@@ -9244,6 +9244,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wordcraft-touchbar"
+version = "0.18.1"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+]
+
+[[package]]
 name = "wordcraft-ui-egui"
 version = "0.18.1"
 dependencies = [
@@ -9272,6 +9282,7 @@ dependencies = [
  "wordcraft-geom",
  "wordcraft-layout",
  "wordcraft-render",
+ "wordcraft-touchbar",
  "wordcraft-zotero",
  "zbus",
 ]

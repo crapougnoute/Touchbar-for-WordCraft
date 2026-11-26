@@ -65,6 +65,11 @@ impl Session {
         self.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, PartKind::Header | PartKind::Footer))
     }
 
+    /// The colour the highlighter applies (Text Highlight Color's button, the last one chosen).
+    pub fn last_highlight(&self) -> wordcraft_doc::props::Highlight {
+        self.last_highlight
+    }
+
     /// Document revision (bumped by every change).
     pub fn rev(&self) -> u64 {
         self.rev

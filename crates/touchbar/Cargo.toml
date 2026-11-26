@@ -1,0 +1,33 @@
+[package]
+name = "wordcraft-touchbar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WordCraft on the MacBook Pro Touch Bar: formatting buttons and word suggestions (macOS only; empty elsewhere)"
+
+[dependencies]
+# The window the bar is attached to, as eframe hands it over.
+raw-window-handle = "0.6"
+
+# The versions already in the tree through eframe, winit and craft-appkit (MIT).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSSet", "NSObject"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSTouchBar", "NSTouchBarItem", "NSCustomTouchBarItem", "NSPopoverTouchBarItem", "NSButton", "NSButtonCell", "NSControl",
+    "NSCell", "NSView", "NSResponder", "NSWindow", "NSImage", "NSColor", "NSAccessibilityProtocols", "objc2-core-foundation",
+] }
+
+# The workspace lints with `unsafe_code` at `deny` rather than `forbid`: `mac.rs` allows it for its
+# AppKit calls, each block with a `// SAFETY:` comment. Cargo cannot override one workspace lint.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
+
+[lints.clippy]
+cognitive_complexity = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "deny"
+type_complexity = "allow"

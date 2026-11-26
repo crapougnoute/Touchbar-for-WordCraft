@@ -68,6 +68,8 @@ struct App {
     /// The app binary's last step as the app leaves, run once at the end of `finish` (a Nightly
     /// quit ends the process inside AppKit's terminate, after eframe's `on_exit`).
     exit: Option<Box<dyn FnOnce()>>,
+    /// The MacBook Pro Touch Bar: formatting and word suggestions (nothing elsewhere).
+    touch_bar: wordcraft_ui_egui::touch_bar::TouchBarHost,
 }
 
 impl App {
@@ -75,6 +77,7 @@ impl App {
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.app.logic(ctx);
+        self.touch_bar.tick(&mut self.app, ctx, frame.map(|f| f as &dyn wordcraft_ui_egui::touch_bar::HasWindowHandle));
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
@@ -804,6 +807,7 @@ fn main() -> eframe::Result {
                 settings,
                 spool,
                 control: control_server,
+                touch_bar: Default::default(),
                 exit: Some(Box::new(move || {
                     nightly_session::finish_once(&session_for_exit, noticed_for_exit.load(std::sync::atomic::Ordering::Relaxed));
                 })),
@@ -1014,7 +1018,7 @@ mod smoke {
             let drops = intake.sender();
             let session = Session::new(wordcraft_doc::Document::new());
             let app = WordApp::new(session, services(spool.clone(), intake, false)).with_host(host).with_settings(settings.clone());
-            Run { app: App { app, panels, drops, settings, spool, control: None, exit: None }, frames, ctx, sender }
+            Run { app: App { app, panels, drops, settings, spool, control: None, exit: None, touch_bar: Default::default() }, frames, ctx, sender }
         }
 
         /// One frame as eframe runs it: the input hook once, the logic once, the UI per pass.
