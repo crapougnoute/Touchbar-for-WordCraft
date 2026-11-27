@@ -1,0 +1,60 @@
+//! A small, original set of common sentence openers for WordCraft's language packs. These are
+//! examples to check against the installed proofing dictionary, not a dictionary or a set of
+//! interface translations. Languages without examples can still use openers from the document.
+
+use wordcraft_proof::ProofLang;
+
+pub(super) fn words(lang: ProofLang) -> &'static str {
+    let tag = lang.tag();
+    match tag.split('-').next().unwrap_or_default() {
+        "af" => "Ek Ons Dit Die Vandag",
+        "ar" => "أنا نحن هذا اليوم إذا",
+        "be" => "Я Мы Гэта Сёння Калі",
+        "bg" => "Аз Ние Това Днес Ако",
+        "bs" | "hr" => "Ja Mi Ovo Danas Ako",
+        "ca" => "Jo Nosaltres Això Avui Si",
+        "cs" => "Já My To Dnes Pokud",
+        "cy" => "Rwy Mae Dyma Heddiw Os",
+        "da" => "Jeg Vi Det Her Når",
+        "de" => "Ich Wir Das Heute Wenn Hallo",
+        "el" => "Εγώ Εμείς Αυτό Σήμερα Αν",
+        "en" => "I The We This Hello A It Good In When",
+        "eo" => "Mi Ni La Hodiaŭ Se",
+        "es" => "Yo Nosotros El Hoy Si Una Hola",
+        "et" => "Mina Me See Täna Kui",
+        "fa" => "من ما این امروز اگر",
+        "fr" => "Je Nous Le Un Bon Bonjour Alors Dans",
+        "ga" => "Tá Bhí Seo Inniu Má",
+        "gl" => "Eu Nós Isto Hoxe Se",
+        "he" => "אני אנחנו זה היום אם",
+        "hi" => "मैं हम यह आज अगर",
+        "hu" => "Én Mi Ez Ma Ha",
+        "hy" => "Ես Մենք Սա Այսօր Եթե",
+        "id" => "Saya Kami Ini Hari Jika",
+        "is" => "Ég Við Þetta Í Nú",
+        "it" => "Io Noi Il Oggi Se Ciao",
+        "ka" => "მე ჩვენ ეს დღეს თუ",
+        "ko" => "저는 우리는 오늘 지금 만약",
+        "lt" => "Aš Mes Tai Šiandien Jeigu",
+        "lv" => "Es Mēs Tas Šodien Ja",
+        "mk" => "Јас Ние Ова Денес Ако",
+        "nb" | "no" => "Jeg Vi Det Her Når",
+        "nl" => "Ik Wij Dit Vandaag Als",
+        "nn" => "Eg Vi Det Her Når",
+        "pl" => "Ja My To Dzisiaj Jeśli",
+        "pt" => "Eu Nós O Hoje Se Olá",
+        "ro" => "Eu Noi Asta Astăzi Dacă",
+        "ru" => "Я Мы Это Сегодня Если",
+        "sk" => "Ja My To Dnes Ak",
+        "sl" => "Jaz Mi To Danes Če",
+        "sq" => "Unë Ne Kjo Sot Nëse",
+        "sr" if tag.split('-').any(|part| part.eq_ignore_ascii_case("Latn")) => "Ja Mi Ovo Danas Ako",
+        "sr" => "Ја Ми Ово Данас Ако",
+        "sv" => "Jag Vi Det Här Om",
+        "sw" => "Mimi Sisi Hii Leo Ikiwa",
+        "ta" => "நான் நாம் இது இன்று இப்போது",
+        "tr" => "Ben Biz Bu Bugün Eğer",
+        "vi" => "Tôi Chúng Hôm Đây Nếu",
+        _ => "",
+    }
+}

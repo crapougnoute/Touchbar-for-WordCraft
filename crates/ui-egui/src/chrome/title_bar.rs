@@ -93,8 +93,16 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// either side of the title's place.
 const TITLE_FIT_GAP: f32 = 16.0;
 
+/// The room Close, Minimize and Zoom take at the window's top left on macOS, with their margin.
+const MAC_WINDOW_BUTTONS_WIDTH: f32 = 72.0;
+
 /// AutoSave and the Quick Access Toolbar, at the start of the bar; returns the rect they took.
 fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+    // The window has no title bar of its own on macOS: Close, Minimize and Zoom float over the
+    // bar's start, so AutoSave and Save begin after them (not in full screen, where they hide).
+    if cfg!(target_os = "macos") && !super::interface_direction().is_rtl() && !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+        ui.add_space(MAC_WINDOW_BUTTONS_WIDTH);
+    }
     let switch = autosave(app, ui);
     // Hidden (#1945): neither the buttons nor the … menu; the title centres as before.
     let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui) } else { None };

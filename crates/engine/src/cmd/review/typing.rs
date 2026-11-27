@@ -1,9 +1,9 @@
-//! Suggestions for the word being typed, as a phone keyboard offers them: corrections of a
-//! misspelled word and completions of a word being written, in the language of the word's run.
-//!
-//! Corrections come from the run language's dictionary ([`wordcraft_proof::suggest_in`]);
-//! completions from the words already in the same story that start with what was typed and are
-//! spelled correctly in that language, the most frequent first.
+//! Typing suggestions in the proofing language at the caret. Completions come from the story
+//! and common sentence openers; corrections come from WordCraft's installed dictionary. At a
+//! sentence start, offer opener words instead. No dictionary means no alternatives, not a
+//! fallback to the interface language.
+
+mod starters;
 
 use std::collections::HashMap;
 
@@ -26,11 +26,11 @@ const DICTIONARY_SUGGESTIONS: usize = 8;
 /// The word at the caret and what to offer for it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypingSuggestions {
-    /// The word as typed.
+    /// The word as typed; empty at a sentence start, where `start == end`.
     pub word: String,
     pub start: Pos,
     pub end: Pos,
-    /// The language of the word's run (its proofing language).
+    /// The proofing language of the word being revisited, or the language used for typing.
     pub lang: ProofLang,
     /// Whether the word is misspelled in [`Self::lang`].
     pub misspelled: bool,
@@ -38,51 +38,139 @@ pub struct TypingSuggestions {
     pub suggestions: Vec<String>,
 }
 
-/// The word the caret touches (or the one word the selection covers), with its range and run
-/// language. None in text left unchecked (hyperlinks, hidden text, "Do not check spelling").
-pub(crate) fn word_at_caret(s: &Session) -> Option<(Pos, Pos, String, ProofLang)> {
+/// True when the text before the caret leaves it at the start of a sentence.
+fn is_sentence_start(before: &str) -> bool {
+    let before = before.trim_end_matches(|c: char| c.is_whitespace() || "\"'‘’“”«»‹›()[]".contains(c));
+    before.is_empty() || before.ends_with(['.', '!', '?', '…', '。', '！', '？', '؟'])
+}
+
+/// Caret movement closes the typing group. The position alone doesn't tell us whether the
+/// caret at a word's end is still typing it or has returned there to edit it.
+fn typing_prefix(s: &Session, end: usize) -> bool {
+    s.typing_open() && s.sel.is_collapsed() && s.sel.focus.off == end
+}
+
+fn target(s: &Session) -> Option<TypingSuggestions> {
     let (a, b) = s.sel.ordered();
-    if a.story != b.story || a.path != b.path {
+    if a.story != b.story || a.path != b.path || s.column.as_ref().is_some_and(|block| block.sel == s.sel) {
         return None;
     }
     let para = s.doc.para_at(&s.sel.focus)?;
     if para.text.len() > 100_000 {
         return None;
     }
+    // Use pending formatting for new text, including the paragraph mark and style in an empty
+    // paragraph. Revisited words use the run they are in, not a different run to their left.
+    let typing_lang = || {
+        let rc = s.doc.styles.resolve_char(para.props.style.as_deref(), &s.typing_props());
+        (!(rc.no_proof || rc.hidden || rc.link.is_some())).then(|| ProofLang::from_tag(rc.lang.as_deref()))
+    };
     let text = wordcraft_layout::para::proof_text(para);
-    let (ws, we) = wordcraft_proof::words(&text).into_iter().find(|&(ws, we)| ws <= a.off && b.off <= we)?;
-    // A selection names a word only when it is exactly that word.
-    if !s.sel.is_collapsed() && (a.off, b.off) != (ws, we) {
-        return None;
-    }
+    let (ws, we, lang) = match wordcraft_proof::words(&text).into_iter().find(|&(ws, we)| ws <= a.off && b.off <= we) {
+        Some((ws, we)) => {
+            // A selection names a word only when it is exactly that word.
+            if !s.sel.is_collapsed() && (a.off, b.off) != (ws, we) {
+                return None;
+            }
+            let runs = wordcraft_layout::para::proof_runs(&s.doc, para, None);
+            if runs.iter().any(|r| r.skip && r.range.start < we && ws < r.range.end) {
+                return None;
+            }
+            let lang =
+                if typing_prefix(s, we) { typing_lang()? } else { runs.iter().find(|r| r.range.contains(&ws)).map(|r| r.lang).unwrap_or_default() };
+            (ws, we, lang)
+        }
+        None if s.sel.is_collapsed() && is_sentence_start(text.get(..a.off)?) => (a.off, a.off, typing_lang()?),
+        None => return None,
+    };
     let word = text.get(ws..we)?;
-    if word.len() > MAX_WORD_BYTES || !word.chars().any(char::is_alphabetic) {
+    if word.len() > MAX_WORD_BYTES || (!word.is_empty() && !word.chars().any(char::is_alphabetic)) {
         return None;
     }
-    let runs = wordcraft_layout::para::proof_runs(&s.doc, para, None);
-    if runs.iter().any(|r| r.skip && r.range.start < we && ws < r.range.end) {
-        return None;
-    }
-    let lang = runs.iter().find(|r| r.range.start <= ws && ws < r.range.end).map(|r| r.lang).unwrap_or_default();
     let at = |off| Pos { story: a.story, path: a.path.clone(), off };
-    Some((at(ws), at(we), word.to_string(), lang))
+    Some(TypingSuggestions { word: word.to_string(), start: at(ws), end: at(we), lang, misspelled: false, suggestions: Vec::new() })
 }
 
-/// Suggestions for the word at the caret, at most `max`; None when the caret is not on a word.
+/// At most `max` alternatives for the word at the caret or words to start the next sentence.
+/// Where no dictionary is installed, keep the literal word but don't offer alternatives.
 pub fn typing_suggestions(s: &Session, max: usize) -> Option<TypingSuggestions> {
-    let (start, end, word, lang) = word_at_caret(s)?;
-    let opts = s.prefs.spelling();
-    let misspelled = s.prefs.check_spelling && !wordcraft_proof::is_correct_in_with(&word, lang, &opts);
-    let corrections = if misspelled { wordcraft_proof::suggest_in(&word, DICTIONARY_SUGGESTIONS, lang) } else { Vec::new() };
-    let completions = completions(s, &start, &word, lang, &opts);
-    let suggestions = merge(&word, corrections, completions, max);
-    Some(TypingSuggestions { word, start, end, lang, misspelled, suggestions })
+    suggestions(s, max, false)
 }
 
-/// Words of `word`'s story longer than it and starting with it (ignoring case), spelled
-/// correctly in `lang`, most frequent first and then alphabetically.
-fn completions(s: &Session, at: &Pos, word: &str, lang: ProofLang, opts: &wordcraft_proof::Options) -> Vec<String> {
-    let prefix = word.to_lowercase();
+/// As [`typing_suggestions`], but only offer alternatives from dictionaries installed or set
+/// up in WordCraft. The Touch Bar doesn't use the built-in or system dictionaries as a fallback.
+pub fn installed_typing_suggestions(s: &Session, max: usize) -> Option<TypingSuggestions> {
+    suggestions(s, max, true)
+}
+
+fn suggestions(s: &Session, max: usize, installed_only: bool) -> Option<TypingSuggestions> {
+    let mut t = target(s)?;
+    if !t.lang.is_proofed() || (installed_only && !crate::packs::has_user_dictionary(s, t.lang)) {
+        return (!t.word.is_empty()).then_some(t);
+    }
+    let opts = s.prefs.spelling();
+    let prefix = t.word.to_lowercase();
+    let sentence_initial = t.word.is_empty() || s.doc.para_at(&t.start).and_then(|p| p.text.get(..t.start.off)).is_some_and(is_sentence_start);
+    // These are words for the document, not translated interface labels. Check that each
+    // candidate is actually in the active dictionary (including its regional variant).
+    let strict = wordcraft_proof::Options { ignore_uppercase: false, ignore_numbers: false, ignore_internet: false };
+    let correct = |w: &str| wordcraft_proof::is_correct_in_with(w, t.lang, &strict);
+    let openers = starters::words(t.lang).split_whitespace().filter_map(|w| {
+        let lower = w.to_lowercase();
+        if lower == prefix || !lower.starts_with(&prefix) {
+            return None;
+        }
+        if !sentence_initial && correct(&lower) { Some(lower) } else { correct(w).then(|| w.to_string()) }
+    });
+    if t.word.is_empty() {
+        t.suggestions = openers.take(max).collect();
+        if t.suggestions.len() < max {
+            // For other installed dictionaries, use the sentence openers this author writes.
+            let words = document_words(s, &t.start, "", t.lang, &strict).into_iter().map(|w| capitalized(&w)).filter(|w| correct(w));
+            t.suggestions = merge("", t.suggestions.into_iter().chain(words), max);
+        }
+        return Some(t);
+    }
+
+    t.misspelled = s.prefs.check_spelling && !wordcraft_proof::is_correct_in_with(&t.word, t.lang, &opts);
+    let dictionary = if t.misspelled { wordcraft_proof::suggest_in(&t.word, DICTIONARY_SUGGESTIONS, t.lang) } else { Vec::new() };
+    let (extensions, mut corrections): (Vec<_>, Vec<_>) = dictionary.into_iter().partition(|c| {
+        let lower = c.to_lowercase();
+        lower.len() > prefix.len() && lower.starts_with(&prefix)
+    });
+    let match_case = |w: String| {
+        let cased = in_case_of(&t.word, &w);
+        if cased == w || correct(&cased) { cased } else { w }
+    };
+    // A single letter at its end can still be a prefix (for example, after deleting letters).
+    let one_letter = s.sel.is_collapsed() && s.sel.focus.off == t.end.off && t.word.chars().filter(|c| c.is_alphabetic()).nth(1).is_none();
+    if !typing_prefix(s, t.end.off) && !one_letter && !(corrections.is_empty() && extensions.is_empty()) {
+        // An unambiguous repeated-letter fix beats changing that letter to another one.
+        // Keep the dictionary's ordering for all other corrections.
+        corrections.sort_by_key(|w| !drops_repeated_letter(&prefix, &w.to_lowercase()));
+        t.suggestions = merge(&t.word, corrections.into_iter().chain(extensions).map(match_case), max);
+    } else {
+        let completions = document_words(s, &t.start, &prefix, t.lang, &strict).into_iter().chain(openers);
+        t.suggestions = merge(&t.word, completions.chain(extensions).chain(corrections).map(match_case), max);
+    }
+    Some(t)
+}
+
+/// Whether a dictionary candidate differs only by removing one repeated letter, such as
+/// `beautifull` → `beautiful`. Compare UTF-8 characters rather than bytes.
+fn drops_repeated_letter(word: &str, candidate: &str) -> bool {
+    let mut candidate = candidate.chars().peekable();
+    for (offset, c) in word.char_indices() {
+        if candidate.next_if_eq(&c).is_none() {
+            return c.is_alphabetic() && word[..offset].ends_with(c) && word[offset + c.len_utf8()..].chars().eq(candidate);
+        }
+    }
+    false
+}
+
+/// Words of the same story that can complete `prefix`, or start a sentence if it is empty.
+/// Most frequent first, spell-checked in the caret's language.
+fn document_words(s: &Session, at: &Pos, prefix: &str, lang: ProofLang, opts: &wordcraft_proof::Options) -> Vec<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut scanned = 0usize;
     for path in s.doc.para_paths(at.story) {
@@ -93,9 +181,17 @@ fn completions(s: &Session, at: &Pos, word: &str, lang: ProofLang, opts: &wordcr
         }
         for (a, b) in wordcraft_proof::words(&para.text) {
             let Some(w) = para.text.get(a..b) else { continue };
-            // The word being typed is no completion of itself (`path`'s own copy of it included).
-            if w.len() > word.len() && w.len() <= MAX_WORD_BYTES && w.to_lowercase().starts_with(&prefix) {
-                *counts.entry(w.to_lowercase()).or_default() += 1;
+            if w.len() > MAX_WORD_BYTES || !w.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            let lower = w.to_lowercase();
+            let fits = if prefix.is_empty() {
+                para.text.get(..a).is_some_and(is_sentence_start)
+            } else {
+                lower.len() > prefix.len() && lower.starts_with(prefix)
+            };
+            if fits {
+                *counts.entry(lower).or_default() += 1;
             }
         }
     }
@@ -111,18 +207,13 @@ fn completions(s: &Session, at: &Pos, word: &str, lang: ProofLang, opts: &wordcr
         .collect()
 }
 
-/// Completions from the document first (the words this author writes), then corrections that
-/// start like the word (they complete it too), then the other corrections; each in the word's
-/// case, never the word itself, no repeats.
-fn merge(word: &str, corrections: Vec<String>, completions: Vec<String>, max: usize) -> Vec<String> {
-    let prefix = word.to_lowercase();
-    let (completing, other): (Vec<String>, Vec<String>) = corrections.into_iter().partition(|c| c.to_lowercase().starts_with(&prefix));
-    let mut out: Vec<String> = Vec::with_capacity(max);
-    for candidate in completions.into_iter().chain(completing).chain(other) {
+/// Keep candidate order and dictionary casing, without repeats or the literal word itself.
+fn merge(word: &str, candidates: impl IntoIterator<Item = String>, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for candidate in candidates {
         if out.len() >= max {
             break;
         }
-        let candidate = in_case_of(word, &candidate);
         if candidate != word && !candidate.trim().is_empty() && !out.iter().any(|o| o.to_lowercase() == candidate.to_lowercase()) {
             out.push(candidate);
         }
@@ -151,7 +242,8 @@ fn in_case_of(word: &str, candidate: &str) -> String {
 /// `review.typingSuggestions`.
 pub(super) fn suggestions_command(s: &mut Session, v: &Value) -> CmdResult {
     let max = p::u64(v, "max").map_or(3, |m| m.clamp(1, 20) as usize);
-    Ok(typing_suggestions(s, max).map_or(Value::Null, |t| {
+    let installed_only = p::bool(v, "installedOnly").unwrap_or(false);
+    Ok(suggestions(s, max, installed_only).map_or(Value::Null, |t| {
         json!({
             "word": t.word, "start": pos_json(&t.start), "end": pos_json(&t.end), "lang": t.lang.tag(),
             "misspelled": t.misspelled, "suggestions": t.suggestions,
@@ -159,18 +251,38 @@ pub(super) fn suggestions_command(s: &mut Session, v: &Value) -> CmdResult {
     }))
 }
 
-/// `review.replaceWord`: replaces the word at the caret with `text`, as typing would, then adds a
-/// space unless one (or punctuation) already follows or `space` is false.
+/// Replace a word, or insert a starter at an empty sentence start if requested. A tap on the
+/// literal word accepts it without rewriting the existing text or its formatting.
 pub(super) fn replace_word(s: &mut Session, v: &Value) -> CmdResult {
-    let text = p::req_str(v, "text")?.to_string();
-    if text.trim().is_empty() || text.chars().any(char::is_control) {
+    let text = p::req_str(v, "text")?;
+    if text.trim().is_empty() || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
         return Err(CmdError::Params("`text` must be a word: not empty, no line breaks or control characters".into()));
     }
-    let (a, b, _, _) = word_at_caret(s).ok_or_else(|| CmdError::Failed("no word at the caret".into()))?;
-    let next = s.doc.para_at(&b).and_then(|p| p.text.get(b.off..)).and_then(|t| t.chars().next());
-    let space = p::bool(v, "space").unwrap_or(true) && next.is_none_or(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"…»”’)".contains(c));
-    s.sel = Selection { anchor: a, focus: b };
-    super::super::type_text(s, &if space { format!("{text} ") } else { text })?;
+    let at_sentence_start = p::bool(v, "atSentenceStart").unwrap_or(false);
+    let t = target(s)
+        .filter(|t| t.word.is_empty() == at_sentence_start)
+        .ok_or_else(|| CmdError::Failed(if at_sentence_start { "not at an empty sentence start" } else { "no word at the caret" }.into()))?;
+    let para = s.doc.para_at(&t.end);
+    let next = para.and_then(|p| p.text.get(t.end.off..)).and_then(|t| t.chars().next());
+    let leading = at_sentence_start && para.and_then(|p| p.text.get(..t.start.off)).is_some_and(|before| before.ends_with(['.', '!', '?', '…', '؟']));
+    let finishing = at_sentence_start || (s.sel.is_collapsed() && s.sel.focus.off == t.end.off);
+    let trailing = p::bool(v, "space").unwrap_or(finishing) && next.is_none_or(char::is_alphanumeric);
+    let mut insert = String::new();
+    if text == t.word {
+        s.sel = Selection::caret(t.end);
+    } else {
+        s.sel = Selection { anchor: t.start, focus: t.end };
+        if leading {
+            insert.push(' ');
+        }
+        insert.push_str(text);
+    }
+    if trailing {
+        insert.push(' ');
+    }
+    if !insert.is_empty() {
+        super::super::type_text(s, &insert)?;
+    }
     sel_result(s)
 }
 
@@ -205,12 +317,37 @@ mod tests {
 
     #[test]
     fn a_word_being_typed_is_completed_from_the_document() {
-        let mut s = session("Encyclopedia articles. Encyclopedia readers. Enc");
+        let mut s = session("Encyclopedia articles. Encyclopedia readers. ");
         s.run("review.language", &json!({"lang": "en-US", "scope": "document"})).unwrap();
         caret_at_end(&mut s);
+        s.run("text.insert", &json!({"text": "Enc", "raw": true})).unwrap();
         let t = typing_suggestions(&s, 3).unwrap();
         assert_eq!(t.word, "Enc");
         assert_eq!(t.suggestions.first().map(String::as_str), Some("Encyclopedia"));
+    }
+
+    #[test]
+    fn a_revisited_typo_uses_its_dictionary_before_document_completions() {
+        let before = "Beautifully. Élan ";
+        let start = before.len();
+        let end = start + "Beautifull".len();
+        let original = format!("{before}Beautifull。");
+        let mut s = session(&original);
+        s.run("review.language", &json!({"lang": "en-US", "scope": "document"})).unwrap();
+        s.doc.format_range(&Pos::body(0, "Beautifully. ".len()), &Pos::body(0, start), &|c| c.lang = Some("x-none".into())).unwrap();
+        // After a differently tagged space, the caret at the word's left edge must not use that
+        // space's language. At its right edge, "Beautifully" from the story must not crowd out the
+        // dictionary's correction.
+        for off in [start, end] {
+            s.run("caret.set", &json!({"pos": {"block": 0, "off": off}})).unwrap();
+            let t = typing_suggestions(&s, 1).unwrap();
+            assert!(t.misspelled);
+            assert_eq!(t.suggestions.first().map(String::as_str), Some("Beautiful"));
+        }
+        s.run("review.replaceWord", &json!({"text": "Beautiful"})).unwrap();
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, format!("{before}Beautiful。"));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, original);
     }
 
     /// A word in a language WordCraft doesn't proof is never "corrected" with another
@@ -256,8 +393,41 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_opener_is_inserted_without_replacing_the_previous_word() {
+        let mut s = session("Hello!");
+        caret_at_end(&mut s);
+        s.run("review.replaceWord", &json!({"text": "This", "atSentenceStart": true})).unwrap();
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).starts_with("Hello! This "));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).trim_end_matches('\n'), "Hello!");
+    }
+
+    #[test]
+    fn accepting_a_correction_inside_a_word_replaces_it_without_appending_a_space() {
+        let mut s = session("Please recieve");
+        s.run("review.language", &json!({"lang": "en-US", "scope": "document"})).unwrap();
+        s.sel = Selection::caret(Pos::body(0, "Please re".len()));
+        let t = typing_suggestions(&s, 2).unwrap();
+        let correction = t.suggestions.iter().find(|word| word.as_str() == "receive").unwrap();
+        s.run("review.replaceWord", &json!({"text": correction})).unwrap();
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "Please receive");
+    }
+
+    #[test]
+    fn accept_as_typed_preserves_formatting_inside_the_word() {
+        let mut s = session("Bin");
+        s.doc.format_range(&Pos::body(0, 1), &Pos::body(0, 3), &|c| c.bold = Some(true)).unwrap();
+        caret_at_end(&mut s);
+        s.run("review.replaceWord", &json!({"text": "Bin"})).unwrap();
+        let para = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(para.text, "Bin ");
+        assert_ne!(para.props_of_char(0).bold, para.props_of_char(1).bold);
+    }
+
+    #[test]
     fn the_case_of_the_typed_word_is_kept() {
-        assert_eq!(merge("THS", vec!["this".into()], vec![], 3), vec!["THIS".to_string()]);
-        assert_eq!(merge("Ths", vec!["this".into()], vec![], 3), vec!["This".to_string()]);
+        assert_eq!(in_case_of("THS", "this"), "THIS");
+        assert_eq!(in_case_of("Ths", "this"), "This");
+        assert_eq!(in_case_of("ÉL", "élan"), "ÉLAN");
     }
 }

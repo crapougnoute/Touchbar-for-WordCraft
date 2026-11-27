@@ -1,14 +1,17 @@
-//! WordCraft on the MacBook Pro Touch Bar: Bold, Italic, the highlighter and its colours, the
-//! font size, and three suggestions for the word being typed.
+//! WordCraft on the MacBook Pro Touch Bar: the highlighter, Bold, Italic, A− and A+ on the
+//! left, and a collapsible three-cell word suggestion strip to their right. The strip uses
+//! AppKit's [candidate list item](https://developer.apple.com/documentation/appkit/nscandidatelisttouchbaritem).
 //!
 //! The bar only shows a [`State`] and reports the buttons pressed as [`Action`]s; the app turns
 //! those into its registered commands, so the bar can do nothing the automation interface can't.
 //! On other systems (and on a Mac without a Touch Bar) [`TouchBar`] does nothing.
 
+use std::time::Duration;
+
 pub use raw_window_handle::HasWindowHandle;
 
 mod model;
-pub use model::{Action, Config, Labels, State, Swatch};
+pub use model::{Action, Config, Labels, SUGGESTION_SLOTS, State, Swatch};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -17,7 +20,7 @@ use mac as imp;
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use super::{Action, Config, HasWindowHandle, State};
+    use super::{Action, Config, Duration, HasWindowHandle, State};
 
     pub(crate) struct Inner;
 
@@ -32,7 +35,9 @@ mod imp {
             false
         }
         pub(crate) fn set_config(&mut self, _: Config) {}
-        pub(crate) fn update(&mut self, _: &State) {}
+        pub(crate) fn update(&mut self, _: &State, _: bool) -> Option<Duration> {
+            None
+        }
         pub(crate) fn take_actions(&mut self) -> Vec<Action> {
             Vec::new()
         }
@@ -62,14 +67,14 @@ impl TouchBar {
         self.inner.is_attached()
     }
 
-    /// New labels, colours or sizes (the interface language changed): the bar is built again.
+    /// New labels or colours (the interface language changed): the bar is built again.
     pub fn set_config(&mut self, config: Config) {
         self.inner.set_config(config);
     }
 
-    /// Shows `state`. Only what changed since the last call is sent to AppKit.
-    pub fn update(&mut self, state: &State) {
-        self.inner.update(state);
+    /// Shows `state`. If a transition is in progress, returns when to update again to finish it.
+    pub fn update(&mut self, state: &State, animate: bool) -> Option<Duration> {
+        self.inner.update(state, animate)
     }
 
     /// The buttons pressed since the last call, oldest first.

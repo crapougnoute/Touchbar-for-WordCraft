@@ -13,7 +13,7 @@
 //! Without one (tests, the web build, `ui_shot`) nothing is available and nothing is downloaded.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -809,17 +809,44 @@ fn locale_for_tag(tag: &str, has: &dyn Fn(&str) -> bool) -> Option<String> {
 /// [`your_languages_with`] against the dictionaries on this computer.
 pub fn your_languages(s: &Session) -> Vec<LanguageRow> {
     let folder = s.prefs.dictionaries_folder.clone();
-    your_languages_with(s, folder.as_deref(), &dictionary_file)
+    your_languages_with(s, folder.as_deref(), &|tag| dictionary_file(wordcraft_proof::ProofLang::from_tag(Some(tag))))
 }
 
-/// The Hunspell `.dic` file proofing reads for `tag`'s language now (a built-in-rules language's
-/// own, or a pack language's), if any.
-fn dictionary_file(tag: &str) -> Option<PathBuf> {
-    let lang = wordcraft_proof::ProofLang::from_tag(Some(tag));
-    if let Some((_, f)) = wordcraft_proof::installed_dictionaries().into_iter().find(|(l, _)| *l == lang) {
-        return f;
+/// The Hunspell `.dic` file found for this exact proofing language (English is looked up separately).
+fn dictionary_file(lang: wordcraft_proof::ProofLang) -> Option<PathBuf> {
+    use wordcraft_proof::ProofLang;
+    match lang {
+        ProofLang::Pack(_) | ProofLang::De | ProofLang::Bg => wordcraft_proof::pack_dictionary_file(lang),
+        _ => wordcraft_proof::installed_dictionaries().into_iter().find(|(l, _)| *l == lang)?.1,
     }
-    wordcraft_proof::pack_dictionary_file(lang)
+}
+
+/// Does the caret language use a dictionary the user installed or configured in WordCraft?
+/// An available pack is not enough: proofing may pick a system dictionary instead.
+pub(crate) fn has_user_dictionary(s: &Session, lang: wordcraft_proof::ProofLang) -> bool {
+    use wordcraft_proof::{EnglishSource, ProofLang};
+
+    let file = match wordcraft_proof::english_source(lang) {
+        Some(EnglishSource::Hunspell(file)) => Some(file),
+        Some(_) => None,
+        None => dictionary_file(lang),
+    };
+    let Some(file) = file else { return false };
+    let Some(dir) = file.parent() else { return false };
+    let configured = s.prefs.dictionaries_folder.as_deref().is_some_and(|d| !d.trim().is_empty() && dir == Path::new(d));
+    let installed_pack = || file.file_name().is_some_and(|name| name == "spelling.dic") && installed().iter().any(|pack| pack.path == dir);
+    if !configured && !installed_pack() {
+        return false;
+    }
+
+    // English and pack lookups report a loaded source. The other languages' report only finds a
+    // file, so also check that its slot loaded a nonempty dictionary. `tag()` loses Spanish regions.
+    match lang {
+        ProofLang::Pack(_) | ProofLang::De | ProofLang::Bg => true,
+        _ if lang.is_english() => true,
+        _ if lang.is_spanish() => wordcraft_proof::es::has_dictionary(lang),
+        _ => wordcraft_proof::missing_dictionary(Some(lang.code())).is_none(),
+    }
 }
 
 /// Options › Language › Your languages (unsorted; the window names and sorts them): each English

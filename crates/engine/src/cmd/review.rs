@@ -24,7 +24,7 @@ use comments::{
 };
 pub use comments::{comment_list, comment_range_at_caret};
 use proofing::{all_issues, issue_at, next_issue, suggestions, thesaurus, word_count};
-pub use typing::{TypingSuggestions, typing_suggestions};
+pub use typing::{TypingSuggestions, installed_typing_suggestions, typing_suggestions};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -135,10 +135,10 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"text": string}"#),
         CommandSpec::new("review.typingSuggestions", "Word Suggestions", "Review › Proofing", typing::suggestions_command)
-            .params(r#"{"max"?: number (default 3)} → {"word", "start": Pos, "end": Pos, "lang", "misspelled": bool, "suggestions": [string]} for the word at the caret, in its run's language (corrections, then completions from the document), or null off a word"#)
+            .params(r#"{"max"?: number (default 3), "installedOnly"?: bool (only dictionaries installed or configured in WordCraft)} → {"word", "start": Pos, "end": Pos, "lang", "misspelled": bool, "suggestions": [string]} in the caret's proofing language. A sentence start has an empty word and equal start/end; null means no target."#)
             .pure(),
         CommandSpec::new("review.replaceWord", "Replace Word", "Review › Proofing", typing::replace_word)
-            .params(r#"{"text": string, "space"?: bool (default true: add a space unless one or punctuation follows)} replaces the word at the caret, as typing would"#),
+            .params(r#"{"text": string, "space"?: bool (by default add a space when finishing the word, unless one or punctuation follows), "atSentenceStart"?: bool (insert instead of replacing, only at a sentence start without a word)}"#),
         CommandSpec::new("review.proofing", "Check Spelling as You Type", "File › Options › Proofing", |s, v| {
             s.view.proofing = p::bool(v, "value").unwrap_or(!s.view.proofing);
             s.prefs.check_spelling = s.view.proofing;

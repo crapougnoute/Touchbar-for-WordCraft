@@ -609,6 +609,54 @@ mod tests {
         assert!(!issues.contains("\"labas\"") && !issues.contains("typography"), "{issues}");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn typing_suggestions_use_only_the_installed_dictionary_at_the_caret() {
+        use wordcraft_doc::{Document, Pos};
+
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = crate::custom_dict::TestDir::new("typing-pack");
+        let _reset = Reset;
+        // Original synthetic Hunspell data (MIT). The script-qualified tag cannot pick up an
+        // ordinary French dictionary from the machine, and the store is isolated and offline.
+        let fr = store.path().join("language-packs/fr-latn");
+        std::fs::create_dir_all(&fr).unwrap();
+        std::fs::write(fr.join("pack.toml"), "locale = \"fr-latn\"\nname = \"Français\"\nlicence = \"MIT\"\nclass = \"Embeddable\"\n").unwrap();
+        std::fs::write(fr.join("spelling.aff"), "SET UTF-8\n").unwrap();
+        std::fs::write(fr.join("spelling.dic"), "6\nje\nnous\nle\nfin\nbon\nbonjour\n").unwrap();
+        packs::use_font_store_in(store.path().to_path_buf(), false);
+
+        let mut s = Session::new(Document::from_text("b\nFin.\nEng\nBonjuor!"));
+        s.run("review.language", &json!({"lang": "fr-Latn", "scope": "document"})).unwrap();
+        s.doc.format_range(&Pos::body(2, 0), &Pos::body(2, "Eng".len()), &|c| c.lang = Some("en-US".into())).unwrap();
+        let ask = |s: &mut Session, block: usize, off: usize| {
+            s.run("caret.set", &json!({"pos": {"block": block, "off": off}})).unwrap();
+            s.run("review.typingSuggestions", &json!({"max": 2, "installedOnly": true})).unwrap()
+        };
+        let french = ask(&mut s, 0, 1);
+        assert_eq!(french["word"], "b");
+        assert!(french["suggestions"].as_array().unwrap().contains(&json!("Bon")), "{french}");
+        let openers = ask(&mut s, 1, "Fin.".len());
+        assert_eq!(openers["word"], "");
+        assert!(openers["suggestions"].as_array().unwrap().contains(&json!("Nous")), "{openers}");
+        let english = ask(&mut s, 2, "Eng".len());
+        assert_eq!(english["word"], "Eng");
+        assert_eq!(english["suggestions"], json!([]), "must not fall back to built-in or system English");
+
+        let typo = ask(&mut s, 3, "Bon".len());
+        assert_eq!(typo["word"], "Bonjuor");
+        assert_eq!(typo["misspelled"], true);
+        let correction =
+            typo["suggestions"].as_array().unwrap().iter().find(|word| word.as_str() == Some("Bonjour")).unwrap_or_else(|| panic!("{typo}"));
+        s.run("review.replaceWord", &json!({"text": correction})).unwrap();
+        assert_eq!(s.doc.para_at(&Pos::body(3, 0)).unwrap().text, "Bonjour!");
+
+        s.run("proof.removePack", &json!({"locale": "fr-latn"})).unwrap();
+        let removed = ask(&mut s, 0, 1);
+        assert_eq!(removed["word"], french["word"]);
+        assert_eq!(removed["suggestions"], json!([]), "removing the pack disables suggestions at once");
+    }
+
     /// Japanese, Chinese and Thai have no Hunspell dictionary anywhere: without a pack for them
     /// in the list the status bar doesn't say "(no dictionary)" and the bar offers nothing; once
     /// the list has one, both do.
