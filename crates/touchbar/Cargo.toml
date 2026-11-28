@@ -12,7 +12,7 @@ raw-window-handle = "0.6"
 # The versions already in the tree through eframe, winit and craft-appkit (MIT).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSSet", "NSObject", "NSRange"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator", "NSSet", "NSObject", "NSRange"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "NSTouchBar", "NSTouchBarItem", "NSCustomTouchBarItem", "NSCandidateListTouchBarItem", "NSPopoverTouchBarItem", "NSButton", "NSButtonCell", "NSControl",
     "NSCell", "NSView", "NSResponder", "NSWindow", "NSImage", "NSColor", "NSAccessibilityProtocols", "NSAnimation", "NSAnimationContext", "NSSpellChecker", "objc2-core-foundation",
