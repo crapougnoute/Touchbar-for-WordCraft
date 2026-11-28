@@ -44,6 +44,20 @@ mod imp {
     }
 }
 
+/// Local macOS spelling guesses and completions for one word in an explicitly matched language.
+/// No text is sent to a network service by WordCraft. Off macOS, this returns no candidates.
+pub fn spelling_alternatives(word: &str, language: &str, check_spelling: bool) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::spelling_alternatives(word, language, check_spelling)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (word, language, check_spelling);
+        Vec::new()
+    }
+}
+
 /// The app's Touch Bar. Every method must be called on the main thread (where eframe runs the
 /// app); off it they do nothing.
 pub struct TouchBar {

@@ -1,7 +1,6 @@
-//! Typing suggestions in the proofing language at the caret. Completions come from the story
-//! and common sentence openers; corrections come from WordCraft's installed dictionary. At a
-//! sentence start, offer opener words instead. No dictionary means no alternatives, not a
-//! fallback to the interface language.
+//! Suggestions in the proofing language at the caret, never in the interface language.
+//! WordCraft uses the active dictionary for corrections and completions from the story.
+//! At a sentence start, known opener words can also be offered without a dictionary.
 
 mod starters;
 
@@ -92,25 +91,58 @@ fn target(s: &Session) -> Option<TypingSuggestions> {
 }
 
 /// At most `max` alternatives for the word at the caret or words to start the next sentence.
-/// Where no dictionary is installed, keep the literal word but don't offer alternatives.
 pub fn typing_suggestions(s: &Session, max: usize) -> Option<TypingSuggestions> {
     suggestions(s, max, false)
 }
 
-/// As [`typing_suggestions`], but only offer alternatives from dictionaries installed or set
-/// up in WordCraft. The Touch Bar doesn't use the built-in or system dictionaries as a fallback.
-pub fn installed_typing_suggestions(s: &Session, max: usize) -> Option<TypingSuggestions> {
-    suggestions(s, max, true)
-}
-
 fn suggestions(s: &Session, max: usize, installed_only: bool) -> Option<TypingSuggestions> {
-    let mut t = target(s)?;
-    if !t.lang.is_proofed() || (installed_only && !crate::packs::has_user_dictionary(s, t.lang)) {
+    let t = target(s)?;
+    if installed_only && (!t.lang.is_proofed() || !crate::packs::has_user_dictionary(s, t.lang)) {
         return (!t.word.is_empty()).then_some(t);
     }
-    let opts = s.prefs.spelling();
+    let prefix = prefer_completions(s, &t);
+    Some(generate(&s.doc, t, &s.prefs.spelling(), s.prefs.check_spelling, prefix, max, installed_only))
+}
+
+/// An immutable document snapshot for a suggestion lookup off the UI thread. Document blocks
+/// are shared with the editor and copied on write, so the worker never borrows the live session.
+pub struct TypingRequest {
+    doc: wordcraft_doc::Document,
+    target: TypingSuggestions,
+    options: wordcraft_proof::Options,
+    spell: bool,
+    prefix: bool,
+}
+
+impl TypingRequest {
+    pub fn at(s: &Session) -> Option<Self> {
+        let target = target(s)?;
+        let prefix = prefer_completions(s, &target);
+        Some(Self { doc: s.doc.clone(), target, options: s.prefs.spelling(), spell: s.prefs.check_spelling, prefix })
+    }
+
+    pub fn resolve(self, max: usize) -> TypingSuggestions {
+        generate(&self.doc, self.target, &self.options, self.spell, self.prefix, max, false)
+    }
+}
+
+fn prefer_completions(s: &Session, t: &TypingSuggestions) -> bool {
+    // A single letter at its end can still be a prefix (for example, after deleting letters).
+    typing_prefix(s, t.end.off)
+        || (s.sel.is_collapsed() && s.sel.focus.off == t.end.off && t.word.chars().filter(|c| c.is_alphabetic()).nth(1).is_none())
+}
+
+fn generate(
+    doc: &wordcraft_doc::Document,
+    mut t: TypingSuggestions,
+    opts: &wordcraft_proof::Options,
+    spell: bool,
+    prefix_mode: bool,
+    max: usize,
+    installed_only: bool,
+) -> TypingSuggestions {
     let prefix = t.word.to_lowercase();
-    let sentence_initial = t.word.is_empty() || s.doc.para_at(&t.start).and_then(|p| p.text.get(..t.start.off)).is_some_and(is_sentence_start);
+    let sentence_initial = t.word.is_empty() || doc.para_at(&t.start).and_then(|p| p.text.get(..t.start.off)).is_some_and(is_sentence_start);
     // These are words for the document, not translated interface labels. Check that each
     // candidate is actually in the active dictionary (including its regional variant).
     let strict = wordcraft_proof::Options { ignore_uppercase: false, ignore_numbers: false, ignore_internet: false };
@@ -123,16 +155,23 @@ fn suggestions(s: &Session, max: usize, installed_only: bool) -> Option<TypingSu
         if !sentence_initial && correct(&lower) { Some(lower) } else { correct(w).then(|| w.to_string()) }
     });
     if t.word.is_empty() {
-        t.suggestions = openers.take(max).collect();
-        if t.suggestions.len() < max {
-            // For other installed dictionaries, use the sentence openers this author writes.
-            let words = document_words(s, &t.start, "", t.lang, &strict).into_iter().map(|w| capitalized(&w)).filter(|w| correct(w));
+        if installed_only {
+            t.suggestions = openers.take(max).collect();
+        } else {
+            // Curated words already belong to this language and don't need a download.
+            t.suggestions = starters::words(t.lang).split_whitespace().take(max).map(str::to_owned).collect();
+        }
+        if t.suggestions.len() < max && t.lang.is_proofed() {
+            let words = document_words(doc, &t.start, "", t.lang, &strict).into_iter().map(|w| capitalized(&w));
             t.suggestions = merge("", t.suggestions.into_iter().chain(words), max);
         }
-        return Some(t);
+        return t;
+    }
+    if !t.lang.is_proofed() {
+        return t;
     }
 
-    t.misspelled = s.prefs.check_spelling && !wordcraft_proof::is_correct_in_with(&t.word, t.lang, &opts);
+    t.misspelled = spell && !wordcraft_proof::is_correct_in_with(&t.word, t.lang, opts);
     let dictionary = if t.misspelled { wordcraft_proof::suggest_in(&t.word, DICTIONARY_SUGGESTIONS, t.lang) } else { Vec::new() };
     let (extensions, mut corrections): (Vec<_>, Vec<_>) = dictionary.into_iter().partition(|c| {
         let lower = c.to_lowercase();
@@ -142,18 +181,16 @@ fn suggestions(s: &Session, max: usize, installed_only: bool) -> Option<TypingSu
         let cased = in_case_of(&t.word, &w);
         if cased == w || correct(&cased) { cased } else { w }
     };
-    // A single letter at its end can still be a prefix (for example, after deleting letters).
-    let one_letter = s.sel.is_collapsed() && s.sel.focus.off == t.end.off && t.word.chars().filter(|c| c.is_alphabetic()).nth(1).is_none();
-    if !typing_prefix(s, t.end.off) && !one_letter && !(corrections.is_empty() && extensions.is_empty()) {
-        // An unambiguous repeated-letter fix beats changing that letter to another one.
-        // Keep the dictionary's ordering for all other corrections.
-        corrections.sort_by_key(|w| !drops_repeated_letter(&prefix, &w.to_lowercase()));
-        t.suggestions = merge(&t.word, corrections.into_iter().chain(extensions).map(match_case), max);
+    let completions = || document_words(doc, &t.start, &prefix, t.lang, &strict).into_iter().chain(openers);
+    if prefix_mode {
+        t.suggestions = merge(&t.word, completions().chain(extensions).chain(corrections).map(match_case), max);
     } else {
-        let completions = document_words(s, &t.start, &prefix, t.lang, &strict).into_iter().chain(openers);
-        t.suggestions = merge(&t.word, completions.chain(extensions).chain(corrections).map(match_case), max);
+        // An unambiguous repeated-letter fix beats changing that letter to another one.
+        corrections.sort_by_key(|w| !drops_repeated_letter(&prefix, &w.to_lowercase()));
+        let fixes = merge(&t.word, corrections.into_iter().chain(extensions).map(match_case), max);
+        t.suggestions = if fixes.len() == max { fixes } else { merge(&t.word, fixes.into_iter().chain(completions().map(match_case)), max) };
     }
-    Some(t)
+    t
 }
 
 /// Whether a dictionary candidate differs only by removing one repeated letter, such as
@@ -170,11 +207,11 @@ fn drops_repeated_letter(word: &str, candidate: &str) -> bool {
 
 /// Words of the same story that can complete `prefix`, or start a sentence if it is empty.
 /// Most frequent first, spell-checked in the caret's language.
-fn document_words(s: &Session, at: &Pos, prefix: &str, lang: ProofLang, opts: &wordcraft_proof::Options) -> Vec<String> {
+fn document_words(doc: &wordcraft_doc::Document, at: &Pos, prefix: &str, lang: ProofLang, opts: &wordcraft_proof::Options) -> Vec<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut scanned = 0usize;
-    for path in s.doc.para_paths(at.story) {
-        let Some(para) = s.doc.para(at.story, &path) else { continue };
+    for path in doc.para_paths(at.story) {
+        let Some(para) = doc.para(at.story, &path) else { continue };
         scanned = scanned.saturating_add(para.text.len());
         if scanned > MAX_SCAN_BYTES {
             break;
@@ -297,6 +334,17 @@ mod tests {
         let mut s = Session::new(Document::new());
         s.run("document.setText", &json!({"text": text})).unwrap();
         s
+    }
+
+    #[test]
+    fn a_blank_french_document_offers_localized_starters_without_a_pack() {
+        let mut s = session("");
+        s.run("review.language", &json!({"lang": "fr-Latn", "scope": "document"})).unwrap();
+        let t = TypingRequest::at(&s).unwrap().resolve(3);
+        assert!(t.word.is_empty() && t.start == t.end);
+        assert!(t.suggestions.contains(&"Nous".to_string()), "{:?}", t.suggestions);
+        s.run("review.replaceWord", &json!({"text": "Nous", "atSentenceStart": true})).unwrap();
+        assert_eq!(s.doc.para_at(&t.start).unwrap().text, "Nous ");
     }
 
     fn caret_at_end(s: &mut Session) {

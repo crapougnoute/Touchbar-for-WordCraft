@@ -1,13 +1,16 @@
 //! The MacBook Pro Touch Bar: editing tools on the left, a collapsible three-cell suggestion
-//! strip on the right. Suggestions use the installed WordCraft dictionary at the caret.
+//! strip on the right. Suggestions follow the proofing language at the caret.
 //!
 //! The bar runs the same registered commands as the ribbon (`format.*`,
 //! `review.replaceWord`), so everything it does is also open to automation. Elsewhere than on
 //! macOS [`wordcraft_touchbar::TouchBar`] does nothing.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 use wordcraft_doc::props::{CharProps, Highlight};
-use wordcraft_engine::cmd::review::{TypingSuggestions, installed_typing_suggestions};
+use wordcraft_engine::cmd::review::{TypingRequest, TypingSuggestions};
 use wordcraft_engine::{Selection, Session};
 pub use wordcraft_touchbar::HasWindowHandle;
 use wordcraft_touchbar::{Action, Config, Labels, SUGGESTION_SLOTS, State, Swatch, TouchBar};
@@ -60,7 +63,7 @@ impl Asked {
             selection: s.sel.clone(),
             column_selection: has_column_selection(s),
             typing_open: s.typing_open(),
-            waiting: s.waiting().cloned(),
+            waiting: s.pending.clone(),
             spelling: [p.check_spelling, p.ignore_uppercase, p.ignore_numbers, p.ignore_internet],
         }
     }
@@ -81,7 +84,7 @@ fn suggestions_hidden(app: &WordApp, canvas_focused: bool) -> bool {
         || has_column_selection(&app.session)
         || app.session.math.is_some()
         || !app.canvas.ime_preedit.is_empty()
-        || app.session.ime_text_join_pending()
+        || app.canvas.ime_join_text.is_some()
         || crate::canvas::preview_sel(app).is_some()
 }
 
@@ -111,17 +114,21 @@ fn editor_input_pending(app: &WordApp, ctx: &egui::Context) -> bool {
                 ) || (modifiers.command && matches!(key, Key::A | Key::V | Key::X | Key::Y | Key::Z))
             }
             Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
-                app.canvas.contains(*pos)
+                app.canvas.canvas_rect.is_some_and(|r| r.contains(*pos))
                     && (*pressed
                         || i.pointer.button_double_clicked(PointerButton::Primary)
                         || i.pointer.button_triple_clicked(PointerButton::Primary))
             }
-            Event::PointerButton { pos, button: PointerButton::Secondary, .. } => app.canvas.contains(*pos),
+            Event::PointerButton { pos, button: PointerButton::Secondary, .. } => app.canvas.canvas_rect.is_some_and(|r| r.contains(*pos)),
             Event::PointerMoved(_) => app.canvas.drag_selecting(),
             _ => false,
         })
     })
 }
+
+const TYPING_PAUSE: Duration = Duration::from_millis(140);
+
+type ResultReceiver = Receiver<TypingSuggestions>;
 
 /// The app's Touch Bar and what it last showed.
 #[derive(Default)]
@@ -132,6 +139,8 @@ pub struct TouchBarHost {
     /// Attaching failed once (no AppKit window): not tried again.
     unavailable: bool,
     suggestions: Option<(Asked, Option<TypingSuggestions>)>,
+    deadline: Option<Instant>,
+    job: Option<(Asked, ResultReceiver)>,
     /// The last state sent to the bar, and the editing context it represented.
     last: Option<(Asked, State)>,
 }
@@ -139,7 +148,7 @@ pub struct TouchBarHost {
 impl TouchBarHost {
     /// One frame: attach the bar to `window` the first time, run the buttons pressed since the
     /// last frame, then show the formatting and suggestions at the selection.
-    pub fn tick(&mut self, app: &mut WordApp, ctx: &egui::Context, window: Option<&dyn HasWindowHandle>) {
+    pub fn tick(&mut self, app: &mut WordApp, ctx: &egui::Context, window: &dyn HasWindowHandle) {
         if self.unavailable {
             return;
         }
@@ -149,7 +158,6 @@ impl TouchBarHost {
             TouchBar::new(config(lang), Box::new(move || ctx.request_repaint()))
         });
         if !bar.is_attached() {
-            let Some(window) = window else { return };
             if !bar.attach(window) {
                 self.unavailable = true;
                 self.bar = None;
@@ -162,14 +170,13 @@ impl TouchBarHost {
             self.lang = Some(lang);
         }
         let actions = bar.take_actions();
-        let canvas_focused = app.canvas.focused(ctx);
-        let pending_input = editor_input_pending(app, ctx);
-        if pending_input {
-            // The next logic pass can see where the canvas input actually left the caret.
-            ctx.request_repaint();
-        }
+        let canvas_focused = app.canvas.focused && ctx.input(|i| i.focused);
+        let pending_input = canvas_focused && editor_input_pending(app, ctx);
         self.run_actions(app, actions, canvas_focused, pending_input);
-        let state = self.state(app, canvas_focused);
+        let asked = Asked::at(&app.session);
+        let eligible = enabled(app) && !suggestions_hidden(app, canvas_focused);
+        self.refresh_suggestions(app, ctx, &asked, eligible, pending_input, Instant::now());
+        let state = self.state(app, canvas_focused, &asked);
         if let Some(bar) = &mut self.bar
             && let Some(delay) = bar.update(&state, app.animations_on())
         {
@@ -186,7 +193,11 @@ impl TouchBarHost {
             // Suggestions also belong to the displayed caret and dictionary, not the state an
             // intervening keystroke, other queued action, or pack installation left behind.
             if matches!(action, Action::Suggestion { .. })
-                && (pending_input || state.hide_suggestions || suggestions_hidden(app, canvas_focused) || *shown != Asked::at(&app.session))
+                && (pending_input
+                    || state.hide_suggestions
+                    || suggestions_hidden(app, canvas_focused)
+                    || *shown != Asked::at(&app.session)
+                    || !self.suggestions.as_ref().is_some_and(|(key, result)| key == shown && result.is_some()))
             {
                 continue;
             }
@@ -198,45 +209,100 @@ impl TouchBarHost {
         }
     }
 
-    fn state(&mut self, app: &WordApp, canvas_focused: bool) -> State {
+    fn refresh_suggestions(&mut self, app: &WordApp, ctx: &egui::Context, asked: &Asked, eligible: bool, pending_input: bool, now: Instant) {
+        self.collect_suggestions(app, asked, eligible && !pending_input);
+        if !eligible {
+            self.deadline = None;
+            self.suggestions = None;
+            return;
+        }
+        if pending_input {
+            self.deadline = Some(now + TYPING_PAUSE);
+            self.suggestions = None;
+        }
+        if self.suggestions.as_ref().is_some_and(|(key, _)| key == asked) || self.job.as_ref().is_some_and(|(key, _)| key == asked) {
+            return;
+        }
+        let due = *self.deadline.get_or_insert(now + TYPING_PAUSE);
+        if now < due {
+            ctx.request_repaint_after(due - now);
+        } else if self.job.is_none() {
+            self.deadline = None;
+            self.start_lookup(app, ctx, asked);
+        }
+    }
+
+    fn collect_suggestions(&mut self, app: &WordApp, asked: &Asked, accept: bool) {
+        let Some((key, receiver)) = &self.job else { return };
+        let result = match receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        if accept && key == asked && self.deadline.is_none() {
+            let result = result.map(|mut result| {
+                let max = SUGGESTION_SLOTS - 1;
+                if !result.word.is_empty() && result.suggestions.len() < max {
+                    for candidate in wordcraft_touchbar::spelling_alternatives(&result.word, &result.lang.tag(), app.session.prefs.check_spelling) {
+                        if candidate != result.word && !result.suggestions.contains(&candidate) {
+                            result.suggestions.push(candidate);
+                            if result.suggestions.len() == max {
+                                break;
+                            }
+                        }
+                    }
+                }
+                result
+            });
+            self.suggestions = Some((asked.clone(), result));
+        }
+        self.job = None;
+    }
+
+    fn start_lookup(&mut self, app: &WordApp, ctx: &egui::Context, asked: &Asked) {
+        if let Some(request) = TypingRequest::at(&app.session) {
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            let worker = std::thread::Builder::new().name("touch-bar-suggestions".into()).spawn(move || {
+                let _ = tx.send(request.resolve(SUGGESTION_SLOTS));
+                ctx.request_repaint();
+            });
+            match worker {
+                Ok(_) => {
+                    self.job = Some((asked.clone(), rx));
+                    return;
+                }
+                Err(e) => log::warn!("could not start Touch Bar suggestions: {e}"),
+            }
+        }
+        self.suggestions = Some((asked.clone(), None));
+    }
+
+    fn state(&mut self, app: &WordApp, canvas_focused: bool, asked: &Asked) -> State {
         if !enabled(app) {
             self.last = None;
             return State::default();
         }
         let s = &app.session;
-        let asked = Asked::at(s);
         let hide_suggestions = suggestions_hidden(app, canvas_focused);
-        let highlighter = s.last_highlight().rgb().map(|c| [c.0, c.1, c.2]);
-        if let Some((a, state)) = &self.last
+        let (bold, italic, highlighted) = self
+            .last
+            .as_ref()
             // A column can change its ranges without changing either selection endpoint.
-            && !asked.column_selection
-            && *a == asked
-            && state.hide_suggestions == hide_suggestions
-            && state.highlighter == highlighter
-        {
-            return state.clone();
-        }
-        let st = wordcraft_engine::cmd::format::state(s);
-        let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
-        let suggestions = if hide_suggestions {
-            None
-        } else {
-            if self.suggestions.as_ref().is_none_or(|(a, _)| *a != asked) {
-                self.suggestions = Some((asked.clone(), installed_typing_suggestions(s, SUGGESTION_SLOTS)));
-            }
-            self.suggestions.as_ref().and_then(|(_, t)| t.as_ref())
-        };
+            .filter(|(key, _)| !asked.column_selection && key == asked)
+            .map_or_else(|| wordcraft_engine::cmd::format::native_toggles(s), |(_, state)| (state.bold, state.italic, state.highlighted));
+        let suggestions = self.suggestions.as_ref().filter(|(key, _)| !hide_suggestions && key == asked).and_then(|(_, result)| result.as_ref());
         let state = State {
             enabled: true,
             hide_suggestions,
-            bold: flag("bold"),
-            italic: flag("italic"),
-            highlighted: st.get("highlight").is_some_and(Value::is_string),
-            highlighter,
+            bold,
+            italic,
+            highlighted,
+            highlighter: s.last_highlight().rgb().map(|c| [c.0, c.1, c.2]),
             word: suggestions.filter(|t| !t.word.is_empty()).map(|t| t.word.clone()),
             suggestions: suggestions.map(|t| t.suggestions.clone()).unwrap_or_default(),
         };
-        self.last = Some((asked, state.clone()));
+        self.last = Some((asked.clone(), state.clone()));
         state
     }
 }
@@ -286,7 +352,9 @@ mod tests {
         let mut host = TouchBarHost::default();
         let ctx = egui::Context::default();
         let before = app.session.sel.clone();
-        let word = host.state(&app, true).word.unwrap();
+        let asked = Asked::at(&app.session);
+        host.suggestions = Some((asked.clone(), wordcraft_engine::cmd::review::typing_suggestions(&app.session, 2)));
+        let word = host.state(&app, true, &asked).word.unwrap();
         let action = Action::Suggestion { text: word, at_sentence_start: false };
         let left = egui::Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let hover = egui::Event::PointerMoved(egui::pos2(1.0, 1.0));
@@ -302,14 +370,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_finishing_during_new_input_does_not_publish_its_word() {
+        let app = word_app();
+        let asked = Asked::at(&app.session);
+        let (tx, rx) = mpsc::channel();
+        let mut host = TouchBarHost { job: Some((asked.clone(), rx)), ..Default::default() };
+        tx.send(wordcraft_engine::cmd::review::typing_suggestions(&app.session, 2).unwrap()).unwrap();
+        host.refresh_suggestions(&app, &egui::Context::default(), &asked, true, true, Instant::now());
+        assert!(host.state(&app, true, &asked).word.is_none());
+    }
+
+    #[test]
     fn setting_the_same_caret_clears_the_touch_bars_pending_bold() {
         let mut app = word_app();
         let mut host = TouchBarHost::default();
         app.session.run("format.bold", &json!({})).unwrap();
-        assert!(host.state(&app, true).bold);
+        assert!(host.state(&app, true, &Asked::at(&app.session)).bold);
         let at = app.session.sel.focus.clone();
         app.session.run("caret.set", &json!({"pos": at})).unwrap();
-        assert!(!host.state(&app, true).bold);
+        assert!(!host.state(&app, true, &Asked::at(&app.session)).bold);
     }
 
     /// Every colour the bar offers is one `format.highlight` accepts.

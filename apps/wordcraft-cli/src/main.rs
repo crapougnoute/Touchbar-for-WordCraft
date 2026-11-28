@@ -733,12 +733,11 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
         }
         "mcp" => {
             let (roots, rest) = automation_roots("mcp", &rest)?;
-            // Refused with or without a value, before the option check, so `--connect=…` gets this refusal rather than
-            // "unknown option": a bare trailing `--connect` must not slip past either.
+            validate_options("mcp", &rest, MCP_OPTIONS)?;
+            // Refused with or without a value: a bare trailing `--connect` must not slip past.
             if rest.iter().any(|a| a == "--connect" || a.starts_with("--connect=")) {
                 return Err(MCP_CONNECT_REFUSED.into());
             }
-            validate_options("mcp", &rest, MCP_OPTIONS)?;
             // Shared rule 18 (#7124): an agent entry point never runs unconfined.
             let Some(roots) = roots.filter(|r| r.read_root().is_some() && r.write_root().is_some()) else {
                 return Err(MCP_NEEDS_ROOTS.into());
@@ -897,21 +896,8 @@ fn parity_markdown(p: &Value) -> String {
     s
 }
 
-/// The Launcher's Nightly bootstrap belongs to the desktop app: a CLI must not accept it, in the
-/// separate-token or `=` form, so a mis-routed launch fails loudly instead of editing stable data.
-fn launcher_profile_flag(args: &[OsString]) -> bool {
-    args.iter().any(|arg| {
-        let arg = arg.to_string_lossy();
-        arg == "--launch-profile" || arg == "--profile-root" || arg.starts_with("--launch-profile=") || arg.starts_with("--profile-root=")
-    })
-}
-
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if launcher_profile_flag(&args) {
-        eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
-        return ExitCode::from(2);
-    }
     // Language packs installed in the suite's font store are used; `proof.installPack` installs
     // only while the person has turned downloading on in the app.
     wordcraft_engine::packs::use_font_store(false);

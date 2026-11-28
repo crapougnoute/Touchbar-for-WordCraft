@@ -615,16 +615,16 @@ mod tests {
         use wordcraft_doc::{Document, Pos};
 
         let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store = crate::custom_dict::TestDir::new("typing-pack");
+        let store = std::env::temp_dir().join(format!("wordcraft-typing-pack-{}", std::process::id()));
         let _reset = Reset;
         // Original synthetic Hunspell data (MIT). The script-qualified tag cannot pick up an
         // ordinary French dictionary from the machine, and the store is isolated and offline.
-        let fr = store.path().join("language-packs/fr-latn");
+        let fr = store.join("language-packs/fr-latn");
         std::fs::create_dir_all(&fr).unwrap();
         std::fs::write(fr.join("pack.toml"), "locale = \"fr-latn\"\nname = \"Français\"\nlicence = \"MIT\"\nclass = \"Embeddable\"\n").unwrap();
         std::fs::write(fr.join("spelling.aff"), "SET UTF-8\n").unwrap();
         std::fs::write(fr.join("spelling.dic"), "6\nje\nnous\nle\nfin\nbon\nbonjour\n").unwrap();
-        packs::use_font_store_in(store.path().to_path_buf(), false);
+        packs::use_font_store_in(store.clone(), false);
 
         let mut s = Session::new(Document::from_text("b\nFin.\nEng\nBonjuor!"));
         s.run("review.language", &json!({"lang": "fr-Latn", "scope": "document"})).unwrap();
@@ -654,7 +654,8 @@ mod tests {
         s.run("proof.removePack", &json!({"locale": "fr-latn"})).unwrap();
         let removed = ask(&mut s, 0, 1);
         assert_eq!(removed["word"], french["word"]);
-        assert_eq!(removed["suggestions"], json!([]), "removing the pack disables suggestions at once");
+        assert_eq!(removed["suggestions"], json!([]), "removing the pack disables installed-only suggestions at once");
+        let _ = std::fs::remove_dir_all(store);
     }
 
     /// Japanese, Chinese and Thai have no Hunspell dictionary anywhere: without a pack for them

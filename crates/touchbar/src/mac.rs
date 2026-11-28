@@ -14,13 +14,43 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAnimatablePropertyContainer, NSAnimationContext, NSButton, NSButtonType, NSCandidateListTouchBarItem,
     NSCandidateListTouchBarItemDelegate, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSCustomTouchBarItem, NSImage,
-    NSPopoverTouchBarItem, NSTouchBar, NSTouchBarItem, NSTouchBarItemIdentifierFlexibleSpace, NSTouchBarItemPriorityLow, NSView, NSWindow,
+    NSPopoverTouchBarItem, NSSpellChecker, NSTouchBar, NSTouchBarItem, NSTouchBarItemIdentifierFlexibleSpace, NSTouchBarItemPriorityLow, NSView,
+    NSWindow,
 };
 use objc2_foundation::{NSArray, NSInteger, NSObjectProtocol, NSRange, NSSet, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::model::{self, Item, SUGGESTION_SLOTS, Tag};
 use crate::{Action, Config, State};
+
+pub(crate) fn spelling_alternatives(word: &str, language: &str, check_spelling: bool) -> Vec<String> {
+    if MainThreadMarker::new().is_none() || word.is_empty() || word.len() > 64 || language == "und" {
+        return Vec::new();
+    }
+    let checker = NSSpellChecker::sharedSpellChecker();
+    let available = checker.availableLanguages();
+    let language = language.replace('_', "-");
+    let base = language.split('-').next().unwrap_or(&language);
+    let locale = available
+        .iter()
+        .find(|name| name.to_string().replace('_', "-").eq_ignore_ascii_case(&language))
+        .or_else(|| available.iter().find(|name| name.to_string().eq_ignore_ascii_case(base)));
+    // Never ask macOS to choose a language automatically or to substitute a different language.
+    let Some(locale) = locale else { return Vec::new() };
+    let text = NSString::from_str(word);
+    let range = NSRange::new(0, word.encode_utf16().count());
+    let guesses =
+        check_spelling.then(|| checker.guessesForWordRange_inString_language_inSpellDocumentWithTag(range, &text, Some(&locale), 0)).flatten();
+    let completions = checker.completionsForPartialWordRange_inString_language_inSpellDocumentWithTag(range, &text, Some(&locale), 0);
+    guesses
+        .iter()
+        .chain(completions.iter())
+        .flat_map(|list| list.iter())
+        .take(16)
+        .map(|candidate| candidate.to_string())
+        .filter(|text| !text.is_empty() && !text.chars().any(char::is_whitespace))
+        .collect()
+}
 
 /// An index from a held touch is stale when the app changes the candidates before release.
 #[derive(Clone, Copy, PartialEq, Eq)]

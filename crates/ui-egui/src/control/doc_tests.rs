@@ -3,9 +3,7 @@
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
 
-use craft::automation::control::{ControlRequest, Reply};
-
-use super::handle;
+use super::{ControlRequest, Outcome, handle};
 use crate::{Services, WordApp};
 
 fn app() -> WordApp {
@@ -14,11 +12,11 @@ fn app() -> WordApp {
 
 /// Send one request the way the control channel does and return the reply.
 fn send(a: &mut WordApp, method: &str, params: Value) -> Value {
-    let ctx = crate::test_harness::context();
+    let ctx = egui::Context::default();
     let (req, _reply) = ControlRequest::new(method, params);
     match handle(a, &ctx, &req) {
-        Reply::Done(v) => v,
-        _ => json!({"ok": false, "error": "not a reply"}),
+        Outcome::Done(v) => v,
+        Outcome::Screenshot { .. } => json!({"ok": false, "error": "not a reply"}),
     }
 }
 

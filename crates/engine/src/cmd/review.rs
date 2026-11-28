@@ -24,7 +24,7 @@ use comments::{
 };
 pub use comments::{comment_list, comment_range_at_caret};
 use proofing::{all_issues, issue_at, next_issue, suggestions, thesaurus, word_count};
-pub use typing::{TypingSuggestions, installed_typing_suggestions, typing_suggestions};
+pub use typing::{TypingRequest, TypingSuggestions, typing_suggestions};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
