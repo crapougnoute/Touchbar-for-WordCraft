@@ -1,0 +1,104 @@
+name: Touch Bar build and release
+
+# Builds the Touch Bar fork for macOS. Every push to main and every pull request is compiled and
+# tested. Pushing a tag such as `v0.19.1-touchbar.2` (or running the workflow by hand with a tag)
+# also packages WordCraft.app in a DMG and publishes a GitHub release whose notes are read from
+# `docs/release-notes/<tag>.md`.
+#
+# The fork has no Apple Developer ID: the app is ad-hoc signed and not notarized (see README).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (must already exist), e.g. v0.19.1-touchbar.2"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: touchbar-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and test (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Spelling data (craft-i18n, optional)
+        id: i18n
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          path: craft-i18n
+          ref: e56d26244bbac099bfd42e23fb12f78a4be418a7
+      - name: Use craft-i18n when available
+        if: steps.i18n.outcome == 'success'
+        run: echo "CRAFT_I18N_DIR=$GITHUB_WORKSPACE/craft-i18n/language-data" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (Touch Bar crates)
+        run: cargo clippy --locked -p wordcraft-touchbar -p wordcraft-ui-egui -p wordcraft-engine --all-targets -- -D warnings
+      - name: Tests (Touch Bar and suggestions)
+        run: |
+          cargo test --locked -p wordcraft-touchbar
+          cargo test --locked -p wordcraft-ui-egui touch_bar
+          cargo test --locked -p wordcraft-engine typing
+      - name: Build the app
+        run: cargo build --release --locked -p wordcraft
+
+  release:
+    name: Package and publish the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Spelling data (craft-i18n, optional)
+        id: i18n
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          path: craft-i18n
+          ref: e56d26244bbac099bfd42e23fb12f78a4be418a7
+      - name: Use craft-i18n when available
+        if: steps.i18n.outcome == 'success'
+        run: echo "CRAFT_I18N_DIR=$GITHUB_WORKSPACE/craft-i18n/language-data" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Version from the tag
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "WORDCRAFT_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          test -f "docs/release-notes/$TAG.md" || { echo "::error::docs/release-notes/$TAG.md is missing"; exit 1; }
+      - name: Package WordCraft.app (universal, ad-hoc signed)
+        run: packaging/macos/package.sh --arch universal
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Touchbar for WordCraft ${{ env.TAG }}
+          body_path: docs/release-notes/${{ env.TAG }}.md
+          files: |
+            dist/release/*.dmg
+            dist/release/*.zip
