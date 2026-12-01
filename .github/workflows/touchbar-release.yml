@@ -32,8 +32,10 @@ jobs:
   build:
     name: Build and test (macOS)
     # A tag goes straight to the release job: one macOS runner instead of two, as they are scarce.
+    # Intel runners: the arm64 ones were not available to this repository (capacity). The DMG is
+    # universal either way.
     if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Spelling data (craft-i18n, optional)
@@ -64,7 +66,7 @@ jobs:
   release:
     name: Package and publish the release
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: write
     steps:
