@@ -31,7 +31,7 @@ env:
 jobs:
   build:
     name: Build and test (macOS)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Spelling data (craft-i18n, optional)
@@ -63,7 +63,7 @@ jobs:
     name: Package and publish the release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
     steps:
