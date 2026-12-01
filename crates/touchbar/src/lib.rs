@@ -1,5 +1,5 @@
-//! WordCraft on the MacBook Pro Touch Bar: the highlighter, Bold, Italic, A− and A+ on the
-//! left, and a collapsible three-cell word suggestion strip to their right. The strip uses
+//! WordCraft on the MacBook Pro Touch Bar: the highlighter, the font colour, Bold, Italic and
+//! one A− size A+ block on the left, and a collapsible three-cell word suggestion strip to their right. The strip uses
 //! AppKit's [candidate list item](https://developer.apple.com/documentation/appkit/nscandidatelisttouchbaritem).
 //!
 //! The bar only shows a [`State`] and reports the buttons pressed as [`Action`]s; the app turns

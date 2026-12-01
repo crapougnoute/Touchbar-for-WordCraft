@@ -4,24 +4,92 @@ An **unofficial fork** of the open-source word processor [WordCraft](https://git
 
 ## What this fork adds
 
-- **Formatting controls:** use Bold, Italic, the text highlighter with its color picker, and the font-size buttons without leaving the document.
-- **Word suggestions:** the collapsible strip shows the word you typed in quotes and up to two alternatives. Tap an alternative to replace the word, or tap the quoted word to keep it. At the beginning of a sentence or in an empty paragraph, the strip can offer up to three starters instead.
-- **Suggestions in the document language:** the strip uses the proofing language at the caret, not the interface language. It uses WordCraft's dictionaries and, where available, the matching macOS spelling service to fill remaining slots. Common sentence starters in supported languages do not require a language-pack download. Unavailable suggestions leave slots blank; this is not general next-word prediction.
-- **Typing responsiveness:** the official caret animation is kept. Suggestion lookup waits for a short pause and runs WordCraft's dictionary and document search in the background. Results for a previous caret position are discarded.
+The Touch Bar shows, from left to right:
 
-The Touch Bar controls are for the native macOS app on supported hardware. They are not available in the web build or CLI. The editor's regular spelling underline still uses WordCraft's proofing setup; the macOS fallback applies to Touch Bar suggestions only.
+| Control | What it does |
+| --- | --- |
+| **Highlighter** | Opens a scrolling row of highlight colours (No Color plus Word's fifteen). The button is tinted with the last highlight colour used. |
+| **Font colour** | Opens a scrolling row of text colours: Automatic, black, greys, white and the ten standard colours (dark red to purple). It works like the highlighter, but colours the letters themselves. The button is tinted with the last font colour used, which is shared with the ribbon. |
+| **Bold / Italic** | Toggle buttons that follow the formatting at the caret. |
+| **Font size block `A− 12 A+`** | One block. A− and A+ step the size down or up. The middle shows the size at the caret or selection (`–` when the selection mixes sizes). Tap it to pick a size from a scrolling list (the ribbon's list, 8 to 72). The current size is marked. |
+| **Word suggestions** | A collapsible strip of three cells, on the right. |
+
+### Word suggestions
+
+- **While typing a word:** the first cell shows the word you typed in quotes, and the other two show corrections or completions. Tap an alternative to replace the word, or tap the quoted word to keep it.
+- **At the start of a sentence** or in an empty paragraph: three common sentence starters.
+- **Between words (new):** after a word and a space, the strip offers **next words to continue the sentence**. Words that followed the previous word in your own document come first, then common follow-up words for that word (for example, after French "Je": *suis*, *vais*, *pense*), then very frequent words of the language. Tap one to insert it with a space and get the next suggestions.
+- **In the word's language:** suggestions always use the proofing language at the caret (**Review → Language → Set Proofing Language**), never the interface language. Built-in starters and next words cover French, English, Spanish, German, Italian, Portuguese and Dutch. Starters cover about fifty languages. Other languages rely on your document and the installed dictionary.
+- Corrections use WordCraft's dictionaries and, where available, the macOS spelling service for that same language. Nothing is sent over the network.
+- The strip hides while text is selected, so it never replaces a selection by mistake.
+
+Every Touch Bar button runs one of WordCraft's registered commands, so automation can do the same things: `format.highlight`, `format.color`, `format.bold`, `format.italic`, `format.size`, `format.shrinkFont`, `format.growFont`, `review.typingSuggestions` and `review.replaceWord` (`atSentenceStart: true` inserts a word at an empty caret).
+
+### Responsiveness
+
+The official caret animation is kept. Suggestions are looked up after a short pause in typing, on a background thread. Results for an older caret position are thrown away. The bar sends AppKit only what changed since the last frame.
+
+The Touch Bar controls are for the native macOS app on supported hardware. They are not available in the web build or CLI.
+
+## Download
+
+Pre-built apps are on the [Releases](https://github.com/crapougnoute/Touchbar-for-WordCraft/releases) page. Each release has a universal DMG for Apple silicon and Intel Macs, plus the command-line tool as a zip.
+
+The fork has no Apple Developer ID, so the app is **ad-hoc signed and not notarized**. The first time you open it, macOS blocks it. To open it anyway, right-click **WordCraft.app**, choose **Open**, then confirm, or allow it in **System Settings → Privacy & Security**.
 
 ## Build and run on macOS
 
-Use Rust 1.95 or newer and the macOS command-line developer tools. From this repository:
+Use Rust 1.95 or newer and the macOS command-line developer tools. You don't need administrator rights. From this repository:
 
 ```sh
 cargo run --release --locked -p wordcraft
 ```
 
-Add `-- --sample` to open the sample document. In a blank document, click in the editing area to see sentence starters. To test French suggestions, set **Review → Language → Set Proofing Language** to French, type `bonjuor`, then pause. If the selected language has no available dictionary, see [Spelling dictionaries](docs/spelling-dictionaries.md). To check caret motion, make sure reduced motion is not active and `WORDCRAFT_CARET_GLIDE_MS` is not set to `0`.
+Add `-- --sample` to open the sample document. In a blank document, click in the editing area to see sentence starters, then tap one to see next-word suggestions. To test French suggestions, set **Review → Language → Set Proofing Language** to French, type `bonjuor`, then pause. If the selected language has no available dictionary, see [Spelling dictionaries](docs/spelling-dictionaries.md).
 
-Official installers do not include this fork's Touch Bar additions. The desktop fork disables the upstream updater so that an official installer cannot replace it. Rebuild this repository to update the fork.
+To build the same DMG as a release (ad-hoc signed):
+
+```sh
+packaging/macos/package.sh --arch universal   # writes dist/release/*.dmg and *.zip
+```
+
+To run the checks for the Touch Bar code:
+
+```sh
+cargo fmt --all --check
+cargo clippy -p wordcraft-touchbar -p wordcraft-ui-egui -p wordcraft-engine --all-targets -- -D warnings
+cargo test -p wordcraft-touchbar
+cargo test -p wordcraft-ui-egui touch_bar
+cargo test -p wordcraft-engine typing
+```
+
+Official installers don't include this fork's Touch Bar additions. The fork turns off the upstream updater, so an official installer can't replace it. To update, download a new release or rebuild.
+
+## Where the code is
+
+- `crates/touchbar/src/model.rs`: what the bar shows (`State`) and reports (`Action`), with no AppKit code. It has unit tests.
+- `crates/touchbar/src/mac.rs`: the AppKit `NSTouchBar`, with the popovers, the size block and the candidate strip. This is the only module that uses `unsafe`, and each block has a `// SAFETY:` comment.
+- `crates/ui-egui/src/touch_bar.rs`: links the bar to the app. Each frame it reads the formatting at the caret, runs the commands for buttons that were pressed, and looks up suggestions in the background.
+- `crates/engine/src/cmd/review/typing.rs`: the suggestion engine. It handles corrections, completions, sentence starters and next words. `typing/starters.rs` and `typing/next_words.rs` hold the built-in word lists.
+
+## Releases (GitHub Actions)
+
+`.github/workflows/touchbar-release.yml` does the following:
+
+- On every push to `main` and every pull request: it checks formatting, runs Clippy and the Touch Bar and suggestion tests, and builds the app on a macOS runner.
+- On a pushed tag `v*`, for example `v0.19.1-touchbar.2`: it builds a universal `WordCraft.app`, packages the DMG and CLI zip, and publishes a GitHub release. The notes come from `docs/release-notes/<tag>.md`.
+
+To make a release, write `docs/release-notes/<tag>.md`, commit it to `main`, then push the tag:
+
+```sh
+git tag v0.19.1-touchbar.2
+git push origin v0.19.1-touchbar.2
+```
+
+## Known limits
+
+- The new controls were written and tested without a physical Touch Bar. Their logic is covered by unit tests, but how they look on the bar has not been checked on hardware.
+- Next words come from your document and short built-in lists. This is not a language model, so suggestions stay simple.
 
 ## Upstream documentation and credits
 

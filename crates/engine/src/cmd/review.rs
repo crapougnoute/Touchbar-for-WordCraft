@@ -135,10 +135,10 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"text": string}"#),
         CommandSpec::new("review.typingSuggestions", "Word Suggestions", "Review › Proofing", typing::suggestions_command)
-            .params(r#"{"max"?: number (default 3), "installedOnly"?: bool (only dictionaries installed or configured in WordCraft)} → {"word", "start": Pos, "end": Pos, "lang", "misspelled": bool, "suggestions": [string]} in the caret's proofing language. A sentence start has an empty word and equal start/end; null means no target."#)
+            .params(r#"{"max"?: number (default 3), "installedOnly"?: bool (only dictionaries installed or configured in WordCraft)} → {"word", "start": Pos, "end": Pos, "lang", "misspelled": bool, "suggestions": [string]} in the caret's proofing language. An empty caret (a sentence start, or after a space mid-sentence, where next words are offered) has an empty word and equal start/end; null means no target."#)
             .pure(),
         CommandSpec::new("review.replaceWord", "Replace Word", "Review › Proofing", typing::replace_word)
-            .params(r#"{"text": string, "space"?: bool (by default add a space when finishing the word, unless one or punctuation follows), "atSentenceStart"?: bool (insert instead of replacing, only at a sentence start without a word)}"#),
+            .params(r#"{"text": string, "space"?: bool (by default add a space when finishing the word, unless one or punctuation follows), "atSentenceStart"?: bool (insert at an empty caret instead of replacing: a sentence start or after a space mid-sentence, where there is no word)}"#),
         CommandSpec::new("review.proofing", "Check Spelling as You Type", "File › Options › Proofing", |s, v| {
             s.view.proofing = p::bool(v, "value").unwrap_or(!s.view.proofing);
             s.prefs.check_spelling = s.view.proofing;

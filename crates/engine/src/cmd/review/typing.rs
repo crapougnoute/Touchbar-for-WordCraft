@@ -1,7 +1,9 @@
 //! Suggestions in the proofing language at the caret, never in the interface language.
 //! WordCraft uses the active dictionary for corrections and completions from the story.
-//! At a sentence start, known opener words can also be offered without a dictionary.
+//! At a sentence start, known opener words can also be offered without a dictionary, and after a
+//! space mid-sentence, likely next words from the story and a small curated list.
 
+mod next_words;
 mod starters;
 
 use std::collections::HashMap;
@@ -25,7 +27,8 @@ const DICTIONARY_SUGGESTIONS: usize = 8;
 /// The word at the caret and what to offer for it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypingSuggestions {
-    /// The word as typed; empty at a sentence start, where `start == end`.
+    /// The word as typed; empty at an empty caret (a sentence start or after a space), where
+    /// `start == end`.
     pub word: String,
     pub start: Pos,
     pub end: Pos,
@@ -80,6 +83,11 @@ fn target(s: &Session) -> Option<TypingSuggestions> {
             (ws, we, lang)
         }
         None if s.sel.is_collapsed() && is_sentence_start(text.get(..a.off)?) => (a.off, a.off, typing_lang()?),
+        // After a space in the middle of a sentence, the next word goes here. A caret with more
+        // space after it sits inside a gap between words instead.
+        None if s.sel.is_collapsed() && text.get(..a.off)?.ends_with(char::is_whitespace) && !text.get(a.off..)?.starts_with(char::is_whitespace) => {
+            (a.off, a.off, typing_lang()?)
+        }
         None => return None,
     };
     let word = text.get(ws..we)?;
@@ -90,7 +98,8 @@ fn target(s: &Session) -> Option<TypingSuggestions> {
     Some(TypingSuggestions { word: word.to_string(), start: at(ws), end: at(we), lang, misspelled: false, suggestions: Vec::new() })
 }
 
-/// At most `max` alternatives for the word at the caret or words to start the next sentence.
+/// At most `max` alternatives for the word at the caret, or words to start the next sentence
+/// or go on with this one at an empty caret.
 pub fn typing_suggestions(s: &Session, max: usize) -> Option<TypingSuggestions> {
     suggestions(s, max, false)
 }
@@ -142,7 +151,8 @@ fn generate(
     installed_only: bool,
 ) -> TypingSuggestions {
     let prefix = t.word.to_lowercase();
-    let sentence_initial = t.word.is_empty() || doc.para_at(&t.start).and_then(|p| p.text.get(..t.start.off)).is_some_and(is_sentence_start);
+    let before = doc.para_at(&t.start).map(wordcraft_layout::para::proof_text).and_then(|text| text.get(..t.start.off).map(str::to_owned));
+    let sentence_initial = before.as_deref().is_none_or(is_sentence_start);
     // These are words for the document, not translated interface labels. Check that each
     // candidate is actually in the active dictionary (including its regional variant).
     let strict = wordcraft_proof::Options { ignore_uppercase: false, ignore_numbers: false, ignore_internet: false };
@@ -154,6 +164,10 @@ fn generate(
         }
         if !sentence_initial && correct(&lower) { Some(lower) } else { correct(w).then(|| w.to_string()) }
     });
+    if t.word.is_empty() && !sentence_initial {
+        t.suggestions = next_words(doc, &t, before.as_deref().unwrap_or_default(), &strict, installed_only, max);
+        return t;
+    }
     if t.word.is_empty() {
         if installed_only {
             t.suggestions = openers.take(max).collect();
@@ -244,6 +258,64 @@ fn document_words(doc: &wordcraft_doc::Document, at: &Pos, prefix: &str, lang: P
         .collect()
 }
 
+/// Words to go on with a sentence at an empty caret after `before`: words that followed the
+/// previous word in the story, then common followers of that word, then frequent words.
+fn next_words(
+    doc: &wordcraft_doc::Document,
+    t: &TypingSuggestions,
+    before: &str,
+    opts: &wordcraft_proof::Options,
+    installed_only: bool,
+    max: usize,
+) -> Vec<String> {
+    // Only the word right before the space: a comma or other mark in between ends the phrase.
+    let previous = wordcraft_proof::words(before)
+        .last()
+        .and_then(|&(a, b)| before.get(b..)?.chars().all(char::is_whitespace).then(|| before.get(a..b)).flatten())
+        .map_or_else(String::new, |w| w.chars().flat_map(char::to_lowercase).map(|c| if c == '’' { '\'' } else { c }).collect());
+    let from_doc = if t.lang.is_proofed() && !previous.is_empty() { document_followers(doc, &t.start, &previous, t.lang, opts) } else { Vec::new() };
+    let curated = next_words::followers(t.lang, &previous)
+        .split_whitespace()
+        .chain(next_words::frequent(t.lang).split_whitespace())
+        .filter(|w| !installed_only || wordcraft_proof::is_correct_in_with(w, t.lang, opts))
+        .map(str::to_owned);
+    let fresh = from_doc.into_iter().chain(curated).filter(|w| w.to_lowercase() != previous);
+    merge("", fresh, max)
+}
+
+/// Words of the same story written right after `previous` (lowercase), most frequent first, in
+/// the case they were first written and spell-checked in the caret's language.
+fn document_followers(doc: &wordcraft_doc::Document, at: &Pos, previous: &str, lang: ProofLang, opts: &wordcraft_proof::Options) -> Vec<String> {
+    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+    let mut scanned = 0usize;
+    for path in doc.para_paths(at.story) {
+        let Some(para) = doc.para(at.story, &path) else { continue };
+        scanned = scanned.saturating_add(para.text.len());
+        if scanned > MAX_SCAN_BYTES {
+            break;
+        }
+        let words = wordcraft_proof::words(&para.text);
+        for pair in words.windows(2) {
+            let [(a1, b1), (a2, b2)] = [pair[0], pair[1]];
+            let (Some(first), Some(gap), Some(next)) = (para.text.get(a1..b1), para.text.get(b1..a2), para.text.get(a2..b2)) else { continue };
+            if !gap.chars().all(char::is_whitespace) || next.len() > MAX_WORD_BYTES || !next.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            if first.chars().flat_map(char::to_lowercase).map(|c| if c == '’' { '\'' } else { c }).eq(previous.chars()) {
+                counts.entry(next.to_lowercase()).or_insert_with(|| (0, next.to_string())).0 += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(String, (usize, String))> = counts.into_iter().collect();
+    ranked.sort_unstable_by(|(w1, (c1, _)), (w2, (c2, _))| c2.cmp(c1).then_with(|| w1.cmp(w2)));
+    ranked
+        .into_iter()
+        .take(MAX_COMPLETION_CHECKS)
+        .map(|(_, (_, written))| written)
+        .filter(|w| wordcraft_proof::is_correct_in_with(w, lang, opts))
+        .collect()
+}
+
 /// Keep candidate order and dictionary casing, without repeats or the literal word itself.
 fn merge(word: &str, candidates: impl IntoIterator<Item = String>, max: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -288,8 +360,9 @@ pub(super) fn suggestions_command(s: &mut Session, v: &Value) -> CmdResult {
     }))
 }
 
-/// Replace a word, or insert a starter at an empty sentence start if requested. A tap on the
-/// literal word accepts it without rewriting the existing text or its formatting.
+/// Replace a word, or insert a word at an empty caret (a sentence start or after a space) if
+/// requested. A tap on the literal word accepts it without rewriting the existing text or its
+/// formatting.
 pub(super) fn replace_word(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::req_str(v, "text")?;
     if text.trim().is_empty() || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
@@ -298,7 +371,7 @@ pub(super) fn replace_word(s: &mut Session, v: &Value) -> CmdResult {
     let at_sentence_start = p::bool(v, "atSentenceStart").unwrap_or(false);
     let t = target(s)
         .filter(|t| t.word.is_empty() == at_sentence_start)
-        .ok_or_else(|| CmdError::Failed(if at_sentence_start { "not at an empty sentence start" } else { "no word at the caret" }.into()))?;
+        .ok_or_else(|| CmdError::Failed(if at_sentence_start { "no empty caret to insert a word at" } else { "no word at the caret" }.into()))?;
     let para = s.doc.para_at(&t.end);
     let next = para.and_then(|p| p.text.get(t.end.off..)).and_then(|t| t.chars().next());
     let leading = at_sentence_start && para.and_then(|p| p.text.get(..t.start.off)).is_some_and(|before| before.ends_with(['.', '!', '?', '…', '؟']));
@@ -470,6 +543,50 @@ mod tests {
         let para = s.doc.para_at(&s.sel.focus).unwrap();
         assert_eq!(para.text, "Bin ");
         assert_ne!(para.props_of_char(0).bold, para.props_of_char(1).bold);
+    }
+
+    #[test]
+    fn after_a_space_mid_sentence_next_words_are_offered_and_inserted() {
+        let mut s = session("Je ");
+        s.run("review.language", &json!({"lang": "fr-FR", "scope": "document"})).unwrap();
+        caret_at_end(&mut s);
+        let t = TypingRequest::at(&s).unwrap().resolve(3);
+        assert!(t.word.is_empty() && t.start == t.end && t.lang.tag().starts_with("fr"));
+        assert!(!t.suggestions.is_empty(), "{:?}", t.suggestions);
+        let next = t.suggestions[0].clone();
+        s.run("review.replaceWord", &json!({"text": next, "atSentenceStart": true})).unwrap();
+        assert_eq!(s.doc.para_at(&t.start).unwrap().text, format!("Je {next} "));
+    }
+
+    #[test]
+    fn a_word_that_followed_the_previous_word_in_the_story_comes_first() {
+        let mut s = session("I saw the cat. Then the cat slept. Feed the ");
+        s.run("review.language", &json!({"lang": "en-US", "scope": "document"})).unwrap();
+        caret_at_end(&mut s);
+        let t = TypingRequest::at(&s).unwrap().resolve(3);
+        assert_eq!(t.suggestions.first().map(String::as_str), Some("cat"), "{:?}", t.suggestions);
+        assert_eq!(t.suggestions.len(), 3, "curated words fill the rest: {:?}", t.suggestions);
+    }
+
+    #[test]
+    fn a_word_without_a_space_after_it_is_still_completed() {
+        let mut s = session("Encyclopedia articles. I like Enc");
+        s.run("review.language", &json!({"lang": "en-US", "scope": "document"})).unwrap();
+        caret_at_end(&mut s);
+        let t = TypingRequest::at(&s).unwrap().resolve(3);
+        assert_eq!(t.word, "Enc");
+        assert_eq!(t.suggestions.first().map(String::as_str), Some("Encyclopedia"));
+    }
+
+    #[test]
+    fn a_sentence_start_fills_every_cell() {
+        for lang in ["fr-FR", "en-US"] {
+            let mut s = session("Fin. ");
+            s.run("review.language", &json!({"lang": lang, "scope": "document"})).unwrap();
+            caret_at_end(&mut s);
+            let t = TypingRequest::at(&s).unwrap().resolve(3);
+            assert_eq!(t.suggestions.len(), 3, "{lang}: {:?}", t.suggestions);
+        }
     }
 
     #[test]

@@ -14,14 +14,14 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAnimatablePropertyContainer, NSAnimationContext, NSButton, NSButtonType, NSCandidateListTouchBarItem,
     NSCandidateListTouchBarItemDelegate, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSCustomTouchBarItem, NSImage,
-    NSPopoverTouchBarItem, NSSpellChecker, NSTouchBar, NSTouchBarItem, NSTouchBarItemIdentifierFlexibleSpace, NSTouchBarItemPriorityLow, NSView,
-    NSWindow,
+    NSPopoverTouchBarItem, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSpellChecker, NSStackView, NSTouchBar, NSTouchBarItem,
+    NSTouchBarItemIdentifierFlexibleSpace, NSTouchBarItemPriorityLow, NSView, NSWindow,
 };
-use objc2_foundation::{NSArray, NSInteger, NSObjectProtocol, NSRange, NSSet, NSString};
+use objc2_foundation::{NSArray, NSInteger, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSet, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::model::{self, Item, SUGGESTION_SLOTS, Tag};
-use crate::{Action, Config, State};
+use crate::{Action, Config, Labels, State, Swatch};
 
 pub(crate) fn spelling_alternatives(word: &str, language: &str, check_spelling: bool) -> Vec<String> {
     if MainThreadMarker::new().is_none() || word.is_empty() || word.len() > 64 || language == "und" {
@@ -65,8 +65,9 @@ struct Ivars {
     pressed: RefCell<Vec<Tag>>,
     candidate_press: Cell<CandidatePress>,
     wake: Box<dyn Fn()>,
-    /// The highlighter's colour picker, opened when the highlighter is pressed.
-    colors: RefCell<Option<Retained<NSPopoverTouchBarItem>>>,
+    /// The popovers (the colour pickers and the size list), each by the tag of the button that
+    /// opens it.
+    popovers: RefCell<Vec<(Tag, Retained<NSPopoverTouchBarItem>)>>,
 }
 
 define_class!(
@@ -82,18 +83,18 @@ define_class!(
         // pressed and expects nothing back. Only our buttons have it as their action.
         #[unsafe(method(pressed:))]
         fn pressed(&self, sender: &NSControl) {
-            let Some(tag) = Tag::decode(sender.tag()) else { return };
-            if tag == Tag::Highlight {
-                // The highlighter asks for the colour first; the colour pressed then highlights.
-                if let Ok(colors) = self.ivars().colors.try_borrow()
-                    && let Some(colors) = colors.as_ref()
-                {
-                    // SAFETY: `showPopover:` accepts a nil sender.
-                    unsafe { colors.showPopover(None) };
-                }
-                return;
+            if let Some(tag) = Tag::decode(sender.tag()) {
+                self.press(tag);
             }
-            self.push(tag);
+        }
+
+        // SAFETY: an action method like `pressed:`; only the A− size A+ block has it as its
+        // action, so the sender is that segmented control.
+        #[unsafe(method(sizeSegment:))]
+        fn size_segment(&self, sender: &NSSegmentedControl) {
+            if let Some(tag) = Tag::size_segment(sender.selectedSegment()) {
+                self.press(tag);
+            }
         }
     }
 
@@ -126,7 +127,7 @@ impl Target {
             pressed: RefCell::new(Vec::new()),
             candidate_press: Cell::new(CandidatePress::Idle),
             wake,
-            colors: RefCell::new(None),
+            popovers: RefCell::new(Vec::new()),
         });
         // SAFETY: NSObject's designated initializer takes no arguments and returns the object.
         unsafe { msg_send![super(this), init] }
@@ -147,9 +148,30 @@ impl Target {
         }
     }
 
-    fn set_colors(&self, colors: Option<Retained<NSPopoverTouchBarItem>>) {
-        if let Ok(mut slot) = self.ivars().colors.try_borrow_mut() {
-            *slot = colors;
+    /// A button that opens a popover opens it; a value picked in a popover is queued for the
+    /// app and closes the popover.
+    fn press(&self, tag: Tag) {
+        if let Some(popover) = self.popover(tag) {
+            // SAFETY: `showPopover:` accepts a nil sender.
+            unsafe { popover.showPopover(None) };
+            return;
+        }
+        self.push(tag);
+        if let Some(popover) = tag.opener().and_then(|opener| self.popover(opener)) {
+            // SAFETY: `dismissPopover:` accepts a nil sender.
+            unsafe { popover.dismissPopover(None) };
+        }
+    }
+
+    /// The popover `opener` opens, cloned so no borrow is held while AppKit runs.
+    fn popover(&self, opener: Tag) -> Option<Retained<NSPopoverTouchBarItem>> {
+        let popovers = self.ivars().popovers.try_borrow().ok()?;
+        popovers.iter().find(|(tag, _)| *tag == opener).map(|(_, p)| p.clone())
+    }
+
+    fn set_popovers(&self, popovers: Vec<(Tag, Retained<NSPopoverTouchBarItem>)>) {
+        if let Ok(mut slot) = self.ivars().popovers.try_borrow_mut() {
+            *slot = popovers;
         }
     }
 }
@@ -163,10 +185,14 @@ struct Ui {
     bold: Retained<NSButton>,
     italic: Retained<NSButton>,
     highlight: Retained<NSButton>,
-    colors: Retained<NSPopoverTouchBarItem>,
+    font_color: Retained<NSButton>,
+    /// A−, the size and A+.
+    size: Retained<NSSegmentedControl>,
+    /// The size list's buttons, in [`Config::font_sizes`] order.
+    sizes: Vec<Retained<NSButton>>,
     suggestions: Retained<NSCandidateListTouchBarItem>,
-    /// Every button with `Target` as its target, cleared when the bar goes.
-    buttons: Vec<Retained<NSButton>>,
+    /// Every control with `Target` as its target, cleared when the bar goes.
+    controls: Vec<Retained<NSControl>>,
 }
 
 impl Ui {
@@ -187,10 +213,10 @@ impl Drop for Ui {
     fn drop(&mut self) {
         self.suggestions.setDelegate(None);
         self.target.ivars().candidate_press.set(CandidatePress::Idle);
-        self.target.set_colors(None);
-        for b in &self.buttons {
-            // SAFETY: a nil target is always valid; the button then sends its action nowhere.
-            unsafe { b.setTarget(None) };
+        self.target.set_popovers(Vec::new());
+        for c in &self.controls {
+            // SAFETY: a nil target is always valid; the control then sends its action nowhere.
+            unsafe { c.setTarget(None) };
         }
         self.view.setTouchBar(None);
         if let Some(window) = &self.window {
@@ -294,6 +320,21 @@ impl Inner {
             let tint = if state.highlighted { state.highlighter.map(color) } else { None };
             ui.highlight.setBezelColor(tint.as_deref());
         }
+        if first || old.font_color != state.font_color {
+            ui.font_color.setContentTintColor(state.font_color.map(color).as_deref());
+        }
+        if first || old.font_size != state.font_size {
+            ui.size.setLabel_forSegment(&ns(&state.size_title()), SIZE_SEGMENT);
+            // The list marks the size shown, and scrolls to it.
+            let sizes = &self.config.font_sizes;
+            if let Some(b) = old.size_index(sizes).and_then(|i| ui.sizes.get(i)) {
+                b.setBezelColor(None);
+            }
+            if let Some(b) = state.size_index(sizes).and_then(|i| ui.sizes.get(i)) {
+                b.setBezelColor(Some(&NSColor::controlAccentColor()));
+                b.scrollRectToVisible(b.bounds());
+            }
+        }
         if !state.enabled || state.hide_suggestions {
             ui.target.invalidate_candidate_press();
         } else if first || !old.enabled || old.hide_suggestions || old.word != state.word || old.suggestions != state.suggestions {
@@ -361,16 +402,7 @@ impl Inner {
         self.refresh_toggles |= pressed.iter().any(|tag| matches!(tag, Tag::Bold | Tag::Italic));
         let empty = State::default();
         let shown = self.shown.as_ref().unwrap_or(&empty);
-        pressed
-            .into_iter()
-            .filter_map(|tag| {
-                if let (Tag::Color(_), Some(ui)) = (tag, &self.ui) {
-                    // SAFETY: `dismissPopover:` accepts a nil sender.
-                    unsafe { ui.colors.dismissPopover(None) };
-                }
-                tag.action(shown)
-            })
-            .collect()
+        pressed.into_iter().filter_map(|tag| tag.action(shown)).collect()
     }
 }
 
@@ -413,8 +445,8 @@ fn ns(s: &str) -> Retained<NSString> {
 const BOLD: &str = "org.wordcraft.touchbar.bold";
 const ITALIC: &str = "org.wordcraft.touchbar.italic";
 const HIGHLIGHT: &str = "org.wordcraft.touchbar.highlight";
-const SHRINK: &str = "org.wordcraft.touchbar.shrink";
-const GROW: &str = "org.wordcraft.touchbar.grow";
+const FONT_COLOR: &str = "org.wordcraft.touchbar.fontColor";
+const SIZE: &str = "org.wordcraft.touchbar.fontSize";
 const SUGGESTIONS_ID: &str = "org.wordcraft.touchbar.suggestions";
 
 /// The main bar's identifiers for `items`, in order.
@@ -425,11 +457,11 @@ fn identifiers(items: &[Item]) -> Retained<NSArray<NSString>> {
         .iter()
         .map(|item| match item {
             Item::Highlight => Some(ns(HIGHLIGHT)),
+            Item::FontColor => Some(ns(FONT_COLOR)),
             Item::Bold => Some(ns(BOLD)),
             Item::Italic => Some(ns(ITALIC)),
             Item::Suggestions => Some(ns(SUGGESTIONS_ID)),
-            Item::Shrink => Some(ns(SHRINK)),
-            Item::Grow => Some(ns(GROW)),
+            Item::Size => Some(ns(SIZE)),
             Item::Flexible => None,
         })
         .collect();
@@ -479,49 +511,123 @@ fn bar_of(mtm: MainThreadMarker, items: &[(String, Retained<NSTouchBarItem>)]) -
     bar
 }
 
+/// The segment of the size block showing the size, between A− and A+.
+const SIZE_SEGMENT: NSInteger = 1;
+/// Wide enough for "10.5" so the block keeps its width as the size changes.
+const SIZE_SEGMENT_WIDTH: f64 = 48.0;
+/// The Touch Bar's height, in points.
+const BAR_HEIGHT: f64 = 30.0;
+/// A popover's row scrolls past this width, leaving room for its close button and the Control Strip.
+const MAX_ROW_WIDTH: f64 = 560.0;
+
+/// A−, the size and A+ as one segmented control: one block on the bar.
+fn size_block(mtm: MainThreadMarker, target: &Target, l: &Labels) -> Retained<NSSegmentedControl> {
+    let titles = [ns("A\u{2212}"), ns("\u{2013}"), ns("A+")];
+    let refs = titles.each_ref().map(|t| &**t);
+    let target: &AnyObject = target;
+    // SAFETY: `sizeSegment:` is `Target`'s action method, taking the segmented control. As for
+    // buttons, `Inner` keeps the target for as long as the bar and `Ui::drop` clears it.
+    let block = unsafe {
+        NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+            &NSArray::from_slice(&refs),
+            NSSegmentSwitchTracking::Momentary,
+            Some(target),
+            Some(sel!(sizeSegment:)),
+            mtm,
+        )
+    };
+    block.setWidth_forSegment(SIZE_SEGMENT_WIDTH, SIZE_SEGMENT);
+    for (segment, label) in [&l.shrink, &l.font_size, &l.grow].into_iter().enumerate() {
+        block.setToolTip_forSegment(Some(&ns(label)), segment as NSInteger);
+    }
+    block.setAccessibilityLabel(Some(&ns(&l.font_size)));
+    block
+}
+
+/// A button per colour, sending `tag(i)`: a swatch, or `none` (a symbol, else the name) for
+/// No Color and Automatic.
+fn swatch_buttons(mtm: MainThreadMarker, target: &Target, swatches: &[Swatch], tag: fn(usize) -> Tag, none: Option<&str>) -> Vec<Retained<NSButton>> {
+    swatches
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match s.rgb {
+            Some(rgb) => {
+                let b = button(mtm, target, tag(i), None, "\u{2003}\u{2003}", &s.name);
+                b.setBezelColor(Some(&color(rgb)));
+                b
+            }
+            None => button(mtm, target, tag(i), none, &s.name, &s.name),
+        })
+        .collect()
+}
+
+/// `buttons` in a row that scrolls sideways when it is wider than the popover has room for.
+fn scrolling_row(mtm: MainThreadMarker, buttons: &[Retained<NSButton>]) -> Retained<NSView> {
+    let views: Vec<&NSView> = buttons.iter().map(|b| -> &NSView { b }).collect();
+    let row = NSStackView::stackViewWithViews(&NSArray::from_slice(&views), mtm);
+    row.setSpacing(8.0);
+    let size = row.fittingSize();
+    row.setFrameSize(NSSize::new(size.width, size.height.max(BAR_HEIGHT)));
+    // Lay the buttons out now so the size shown can be scrolled to before the list opens.
+    row.layoutSubtreeIfNeeded();
+    let width = size.width.min(MAX_ROW_WIDTH);
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, BAR_HEIGHT)));
+    scroll.setDrawsBackground(false);
+    scroll.setDocumentView(Some(&row));
+    scroll.widthAnchor().constraintEqualToConstant(width).setActive(true);
+    Retained::into_super(scroll)
+}
+
+/// A bar item shown as `opener`, which opens a popover of `buttons` in a scrolling row.
+fn popover(mtm: MainThreadMarker, id: &str, opener: &NSView, label: &str, buttons: &[Retained<NSButton>]) -> Retained<NSPopoverTouchBarItem> {
+    let row_id = format!("{id}.list");
+    let row = custom(mtm, &row_id, &scrolling_row(mtm, buttons), label);
+    let item = NSPopoverTouchBarItem::initWithIdentifier(NSPopoverTouchBarItem::alloc(mtm), &ns(id));
+    item.setPopoverTouchBar(&bar_of(mtm, &[(row_id, Retained::into_super(row))]));
+    item.setCustomizationLabel(Some(&ns(label)));
+    // The bar shows the opener itself; its action opens the popover.
+    item.setCollapsedRepresentation(opener);
+    item
+}
+
+/// A size as the user reads it: whole sizes without a decimal.
+fn size_title(size: f32) -> String {
+    State { font_size: Some(size), ..State::default() }.size_title()
+}
+
 fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view: Retained<NSView>) -> Ui {
     let l = &config.labels;
-    let mut buttons = Vec::new();
-    let mut keep = |b: Retained<NSButton>| {
-        buttons.push(b.clone());
-        b
-    };
     let toggle = |b: Retained<NSButton>| {
         b.setButtonType(NSButtonType::PushOnPushOff);
         b
     };
-    let bold = keep(toggle(button(mtm, target, Tag::Bold, Some("bold"), "B", &l.bold)));
-    let italic = keep(toggle(button(mtm, target, Tag::Italic, Some("italic"), "I", &l.italic)));
-    let highlight = keep(button(mtm, target, Tag::Highlight, Some("highlighter"), &l.highlight, &l.highlight));
-    // A− and A+, as the user reads them on a font size control.
-    let shrink = keep(button(mtm, target, Tag::Shrink, None, "A−", &l.shrink));
-    let grow = keep(button(mtm, target, Tag::Grow, None, "A+", &l.grow));
+    let bold = toggle(button(mtm, target, Tag::Bold, Some("bold"), "B", &l.bold));
+    let italic = toggle(button(mtm, target, Tag::Italic, Some("italic"), "I", &l.italic));
+    let highlight = button(mtm, target, Tag::Highlight, Some("highlighter"), &l.highlight, &l.highlight);
+    let font_color = button(mtm, target, Tag::FontColorMenu, Some("character"), "A", &l.font_color);
+    let size = size_block(mtm, target, l);
 
-    // The colour picker: no button of its own on the bar, the highlighter opens it.
-    let swatches: Vec<(String, Retained<NSTouchBarItem>)> = config
-        .swatches
+    // The popovers: no buttons of their own on the bar, the highlighter, the font colour button
+    // and the size open them.
+    let highlights = swatch_buttons(mtm, target, &config.swatches, Tag::Color, Some("xmark"));
+    let font_colors = swatch_buttons(mtm, target, &config.font_colors, Tag::FontColor, None);
+    let sizes: Vec<Retained<NSButton>> = config
+        .font_sizes
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let id = format!("{HIGHLIGHT}.color{i}");
-            let b = keep(match s.rgb {
-                Some(rgb) => {
-                    let b = button(mtm, target, Tag::Color(i), None, "\u{2003}\u{2003}", &s.name);
-                    b.setBezelColor(Some(&color(rgb)));
-                    b
-                }
-                None => button(mtm, target, Tag::Color(i), Some("xmark"), &s.name, &s.name),
-            });
-            let item = custom(mtm, &id, &b, &s.name);
-            (id, Retained::into_super(item))
+            let title = size_title(*s);
+            button(mtm, target, Tag::Size(i), None, &title, &title)
         })
         .collect();
-    let colors = NSPopoverTouchBarItem::initWithIdentifier(NSPopoverTouchBarItem::alloc(mtm), &ns(HIGHLIGHT));
-    colors.setPopoverTouchBar(&bar_of(mtm, &swatches));
-    colors.setCustomizationLabel(Some(&ns(&l.highlight)));
-    // The bar shows the highlighter button itself; the popover opens from it.
-    colors.setCollapsedRepresentation(&highlight);
-    target.set_colors(Some(colors.clone()));
+    let highlight_item = popover(mtm, HIGHLIGHT, &highlight, &l.highlight, &highlights);
+    let font_color_item = popover(mtm, FONT_COLOR, &font_color, &l.font_color, &font_colors);
+    let size_item = popover(mtm, SIZE, &size, &l.font_size, &sizes);
+    target.set_popovers(vec![
+        (Tag::Highlight, highlight_item.clone()),
+        (Tag::FontColorMenu, font_color_item.clone()),
+        (Tag::SizeMenu, size_item.clone()),
+    ]);
 
     // The suggestion strip, AppKit's candidate list: three words, folded with its chevron.
     let suggestions = NSCandidateListTouchBarItem::<AnyObject>::initWithIdentifier(NSCandidateListTouchBarItem::alloc(mtm), &ns(SUGGESTIONS_ID));
@@ -534,12 +640,12 @@ fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view
     suggestions.setDelegate(Some(ProtocolObject::from_ref(&**target)));
 
     let items: Vec<(String, Retained<NSTouchBarItem>)> = vec![
-        (HIGHLIGHT.into(), Retained::into_super(colors.clone())),
+        (HIGHLIGHT.into(), Retained::into_super(highlight_item)),
+        (FONT_COLOR.into(), Retained::into_super(font_color_item)),
         (BOLD.into(), Retained::into_super(custom(mtm, BOLD, &bold, &l.bold))),
         (ITALIC.into(), Retained::into_super(custom(mtm, ITALIC, &italic, &l.italic))),
+        (SIZE.into(), Retained::into_super(size_item)),
         (SUGGESTIONS_ID.into(), Retained::into_super(suggestions.clone())),
-        (SHRINK.into(), Retained::into_super(custom(mtm, SHRINK, &shrink, &l.shrink))),
-        (GROW.into(), Retained::into_super(custom(mtm, GROW, &grow, &l.grow))),
     ];
     // Nothing shows until the first update sets the items for the state.
     let bar = bar_of(mtm, &[]);
@@ -550,5 +656,13 @@ fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view
     if let Some(w) = &window {
         w.setTouchBar(Some(&bar));
     }
-    Ui { view, window, bar, target: target.clone(), bold, italic, highlight, colors, suggestions, buttons }
+    let controls = [&bold, &italic, &highlight, &font_color]
+        .into_iter()
+        .chain(&highlights)
+        .chain(&font_colors)
+        .chain(&sizes)
+        .map(|b| Retained::into_super(b.clone()))
+        .chain([Retained::into_super(size.clone())])
+        .collect();
+    Ui { view, window, bar, target: target.clone(), bold, italic, highlight, font_color, size, sizes, suggestions, controls }
 }
