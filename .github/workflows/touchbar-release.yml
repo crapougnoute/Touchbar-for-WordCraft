@@ -31,6 +31,8 @@ env:
 jobs:
   build:
     name: Build and test (macOS)
+    # A tag goes straight to the release job: one macOS runner instead of two, as they are scarce.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +63,6 @@ jobs:
 
   release:
     name: Package and publish the release
-    needs: build
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     permissions:
@@ -91,6 +92,11 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "WORDCRAFT_VERSION=${TAG#v}" >> "$GITHUB_ENV"
           test -f "docs/release-notes/$TAG.md" || { echo "::error::docs/release-notes/$TAG.md is missing"; exit 1; }
+      - name: Tests (Touch Bar and suggestions)
+        run: |
+          cargo test --locked -p wordcraft-touchbar
+          cargo test --locked -p wordcraft-ui-egui touch_bar
+          cargo test --locked -p wordcraft-engine typing
       - name: Package WordCraft.app (universal, ad-hoc signed)
         run: packaging/macos/package.sh --arch universal
       - name: Publish the release
