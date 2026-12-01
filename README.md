@@ -8,9 +8,9 @@ The Touch Bar shows, from left to right:
 
 | Control | What it does |
 | --- | --- |
+| **Bold / Italic / Underline** | Toggle buttons that follow the formatting at the caret. |
 | **Highlighter** | Opens a scrolling row of highlight colours (No Color plus Word's fifteen). The button is tinted with the last highlight colour used. |
-| **Font colour** | Opens a scrolling row of text colours: Automatic, black, greys, white and the ten standard colours (dark red to purple). It works like the highlighter, but colours the letters themselves. The button is tinted with the last font colour used, which is shared with the ribbon. |
-| **Bold / Italic** | Toggle buttons that follow the formatting at the caret. |
+| **Font colour** | Opens a scrolling row of every text colour the ribbon offers: Automatic, the document theme's colours with their lighter and darker tints, then the ten standard colours. It works like the highlighter, but colours the letters themselves. The button is tinted with the last font colour used, which is shared with the ribbon. |
 | **Font size block `A− 12 A+`** | One block. A− and A+ step the size down or up. The middle shows the size at the caret or selection (`–` when the selection mixes sizes). Tap it to pick a size from a scrolling list (the ribbon's list, 8 to 72). The current size is marked. |
 | **Word suggestions** | A collapsible strip of three cells, on the right. |
 
@@ -21,9 +21,10 @@ The Touch Bar shows, from left to right:
 - **Between words (new):** after a word and a space, the strip offers **next words to continue the sentence**. Words that followed the previous word in your own document come first, then common follow-up words for that word (for example, after French "Je": *suis*, *vais*, *pense*), then very frequent words of the language. Tap one to insert it with a space and get the next suggestions.
 - **In the word's language:** suggestions always use the proofing language at the caret (**Review → Language → Set Proofing Language**), never the interface language. Built-in starters and next words cover French, English, Spanish, German, Italian, Portuguese and Dutch. Starters cover about fifty languages. Other languages rely on your document and the installed dictionary.
 - Corrections use WordCraft's dictionaries and, where available, the macOS spelling service for that same language. Nothing is sent over the network.
+- **No flicker while typing:** the words shown stay in place as you type and update when you pause. Until they update, taps on them do nothing, so an old suggestion can't replace the word you're typing.
 - The strip hides while text is selected, so it never replaces a selection by mistake.
 
-Every Touch Bar button runs one of WordCraft's registered commands, so automation can do the same things: `format.highlight`, `format.color`, `format.bold`, `format.italic`, `format.size`, `format.shrinkFont`, `format.growFont`, `review.typingSuggestions` and `review.replaceWord` (`atSentenceStart: true` inserts a word at an empty caret).
+Every Touch Bar button runs one of WordCraft's registered commands, so automation can do the same things: `format.bold`, `format.italic`, `format.underline`, `format.highlight`, `format.color`, `format.size`, `format.shrinkFont`, `format.growFont`, `review.typingSuggestions` and `review.replaceWord` (`atSentenceStart: true` inserts a word at an empty caret).
 
 ### Responsiveness
 
@@ -77,7 +78,7 @@ Official installers don't include this fork's Touch Bar additions. The fork turn
 `.github/workflows/touchbar-release.yml` does the following:
 
 - On every push to `main` and every pull request: it checks formatting, runs Clippy and the Touch Bar and suggestion tests, and builds the app on a macOS runner.
-- On a pushed tag `v*`, for example `v0.19.1-touchbar.2`: it builds a universal `WordCraft.app`, packages the DMG and CLI zip, and publishes a GitHub release. The notes come from `docs/release-notes/<tag>.md`.
+- On a pushed tag `v*`, for example `v0.19.1-touchbar.2`: in a single macOS job (runners are scarce), it runs the tests, builds a universal `WordCraft.app`, packages the DMG and CLI zip, and publishes a GitHub release. The notes come from `docs/release-notes/<tag>.md`.
 
 To make a release, write `docs/release-notes/<tag>.md`, commit it to `main`, then push the tag:
 

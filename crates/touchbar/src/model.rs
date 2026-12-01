@@ -9,6 +9,7 @@ pub struct State {
     pub hide_suggestions: bool,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     /// Whether the selection (or the caret's typing) is highlighted.
     pub highlighted: bool,
     /// The colour the highlighter last applied, as sRGB; None for none.
@@ -76,6 +77,7 @@ pub struct Swatch {
 pub struct Labels {
     pub bold: String,
     pub italic: String,
+    pub underline: String,
     pub highlight: String,
     pub font_color: String,
     pub font_size: String,
@@ -101,6 +103,7 @@ pub struct Config {
 pub enum Action {
     Bold,
     Italic,
+    Underline,
     /// Highlight with [`Config::swatches`]`[i]` (picked after pressing the highlighter).
     HighlightColor(usize),
     /// Colour the text with [`Config::font_colors`]`[i]` (picked after pressing the button).
@@ -126,6 +129,7 @@ const SHRINK: isize = 4;
 const GROW: isize = 5;
 const FONT_COLOR_MENU: isize = 6;
 const SIZE_MENU: isize = 7;
+const UNDERLINE: isize = 8;
 const COLOR_BASE: isize = 1000;
 const FONT_COLOR_BASE: isize = 2000;
 const SUGGESTION_BASE: isize = 3000;
@@ -138,6 +142,7 @@ const BLOCK: isize = 1000;
 pub(crate) enum Tag {
     Bold,
     Italic,
+    Underline,
     /// Opens the colour picker; the colour pressed there highlights.
     Highlight,
     /// Opens the font colour picker.
@@ -158,6 +163,7 @@ impl Tag {
         match self {
             Tag::Bold => BOLD,
             Tag::Italic => ITALIC,
+            Tag::Underline => UNDERLINE,
             Tag::Highlight => HIGHLIGHT,
             Tag::Shrink => SHRINK,
             Tag::Grow => GROW,
@@ -175,6 +181,7 @@ impl Tag {
         Some(match tag {
             BOLD => Tag::Bold,
             ITALIC => Tag::Italic,
+            UNDERLINE => Tag::Underline,
             HIGHLIGHT => Tag::Highlight,
             SHRINK => Tag::Shrink,
             GROW => Tag::Grow,
@@ -209,6 +216,7 @@ impl Tag {
         Some(match self {
             Tag::Bold => Action::Bold,
             Tag::Italic => Action::Italic,
+            Tag::Underline => Action::Underline,
             Tag::Highlight | Tag::FontColorMenu | Tag::SizeMenu => return None,
             Tag::Shrink => Action::Shrink,
             Tag::Grow => Action::Grow,
@@ -223,10 +231,11 @@ impl Tag {
 /// An item of the main bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
-    Highlight,
-    FontColor,
     Bold,
     Italic,
+    Underline,
+    Highlight,
+    FontColor,
     /// A−, the size and A+ in one block.
     Size,
     Flexible,
@@ -239,7 +248,7 @@ pub(crate) fn items(state: &State) -> Vec<Item> {
     if !state.enabled {
         return Vec::new();
     }
-    let mut items = vec![Item::Highlight, Item::FontColor, Item::Bold, Item::Italic, Item::Size, Item::Flexible];
+    let mut items = vec![Item::Bold, Item::Italic, Item::Underline, Item::Highlight, Item::FontColor, Item::Size, Item::Flexible];
     if !state.hide_suggestions {
         items.push(Item::Suggestions);
     }
@@ -255,6 +264,7 @@ mod tests {
         let tags = [
             Tag::Bold,
             Tag::Italic,
+            Tag::Underline,
             Tag::Highlight,
             Tag::FontColorMenu,
             Tag::Shrink,
@@ -340,7 +350,7 @@ mod tests {
         let bar = items(&s);
         let at = |x: Item| bar.iter().position(|i| *i == x);
         let strip = at(Item::Suggestions).unwrap();
-        let tools = [Item::Highlight, Item::FontColor, Item::Bold, Item::Italic, Item::Size];
+        let tools = [Item::Bold, Item::Italic, Item::Underline, Item::Highlight, Item::FontColor, Item::Size];
         let places: Vec<_> = tools.iter().map(|t| at(*t)).collect();
         // In this order, all left of the strip.
         assert!(places.iter().all(|p| p.is_some_and(|i| i < strip)), "{bar:?}");

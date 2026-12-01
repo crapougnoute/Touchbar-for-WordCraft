@@ -184,6 +184,7 @@ struct Ui {
     target: Retained<Target>,
     bold: Retained<NSButton>,
     italic: Retained<NSButton>,
+    underline: Retained<NSButton>,
     highlight: Retained<NSButton>,
     font_color: Retained<NSButton>,
     /// A−, the size and A+.
@@ -315,6 +316,9 @@ impl Inner {
         if first || refresh_toggles || old.italic != state.italic {
             ui.italic.setState(on(state.italic));
         }
+        if first || refresh_toggles || old.underline != state.underline {
+            ui.underline.setState(on(state.underline));
+        }
         if first || old.highlighted != state.highlighted || old.highlighter != state.highlighter {
             // The highlighter wears the colour of the highlight under the caret, else none.
             let tint = if state.highlighted { state.highlighter.map(color) } else { None };
@@ -399,7 +403,7 @@ impl Inner {
         if pressed.is_empty() {
             return Vec::new();
         }
-        self.refresh_toggles |= pressed.iter().any(|tag| matches!(tag, Tag::Bold | Tag::Italic));
+        self.refresh_toggles |= pressed.iter().any(|tag| matches!(tag, Tag::Bold | Tag::Italic | Tag::Underline));
         let empty = State::default();
         let shown = self.shown.as_ref().unwrap_or(&empty);
         pressed.into_iter().filter_map(|tag| tag.action(shown)).collect()
@@ -444,6 +448,7 @@ fn ns(s: &str) -> Retained<NSString> {
 
 const BOLD: &str = "org.wordcraft.touchbar.bold";
 const ITALIC: &str = "org.wordcraft.touchbar.italic";
+const UNDERLINE: &str = "org.wordcraft.touchbar.underline";
 const HIGHLIGHT: &str = "org.wordcraft.touchbar.highlight";
 const FONT_COLOR: &str = "org.wordcraft.touchbar.fontColor";
 const SIZE: &str = "org.wordcraft.touchbar.fontSize";
@@ -460,6 +465,7 @@ fn identifiers(items: &[Item]) -> Retained<NSArray<NSString>> {
             Item::FontColor => Some(ns(FONT_COLOR)),
             Item::Bold => Some(ns(BOLD)),
             Item::Italic => Some(ns(ITALIC)),
+            Item::Underline => Some(ns(UNDERLINE)),
             Item::Suggestions => Some(ns(SUGGESTIONS_ID)),
             Item::Size => Some(ns(SIZE)),
             Item::Flexible => None,
@@ -603,6 +609,7 @@ fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view
     };
     let bold = toggle(button(mtm, target, Tag::Bold, Some("bold"), "B", &l.bold));
     let italic = toggle(button(mtm, target, Tag::Italic, Some("italic"), "I", &l.italic));
+    let underline = toggle(button(mtm, target, Tag::Underline, Some("underline"), "U", &l.underline));
     let highlight = button(mtm, target, Tag::Highlight, Some("highlighter"), &l.highlight, &l.highlight);
     let font_color = button(mtm, target, Tag::FontColorMenu, Some("character"), "A", &l.font_color);
     let size = size_block(mtm, target, l);
@@ -640,10 +647,11 @@ fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view
     suggestions.setDelegate(Some(ProtocolObject::from_ref(&**target)));
 
     let items: Vec<(String, Retained<NSTouchBarItem>)> = vec![
-        (HIGHLIGHT.into(), Retained::into_super(highlight_item)),
-        (FONT_COLOR.into(), Retained::into_super(font_color_item)),
         (BOLD.into(), Retained::into_super(custom(mtm, BOLD, &bold, &l.bold))),
         (ITALIC.into(), Retained::into_super(custom(mtm, ITALIC, &italic, &l.italic))),
+        (UNDERLINE.into(), Retained::into_super(custom(mtm, UNDERLINE, &underline, &l.underline))),
+        (HIGHLIGHT.into(), Retained::into_super(highlight_item)),
+        (FONT_COLOR.into(), Retained::into_super(font_color_item)),
         (SIZE.into(), Retained::into_super(size_item)),
         (SUGGESTIONS_ID.into(), Retained::into_super(suggestions.clone())),
     ];
@@ -656,7 +664,7 @@ fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view
     if let Some(w) = &window {
         w.setTouchBar(Some(&bar));
     }
-    let controls = [&bold, &italic, &highlight, &font_color]
+    let controls = [&bold, &italic, &underline, &highlight, &font_color]
         .into_iter()
         .chain(&highlights)
         .chain(&font_colors)
@@ -664,5 +672,5 @@ fn build(mtm: MainThreadMarker, target: &Retained<Target>, config: &Config, view
         .map(|b| Retained::into_super(b.clone()))
         .chain([Retained::into_super(size.clone())])
         .collect();
-    Ui { view, window, bar, target: target.clone(), bold, italic, highlight, font_color, size, sizes, suggestions, controls }
+    Ui { view, window, bar, target: target.clone(), bold, italic, underline, highlight, font_color, size, sizes, suggestions, controls }
 }

@@ -38,25 +38,6 @@ const COLORS: [Highlight; 16] = [
     Highlight::Black,
 ];
 
-/// The font colours offered: Automatic, black, greys and white, then Word's ten standard colours.
-const FONT_COLORS: [(&str, Option<&str>); 15] = [
-    ("Automatic", None),
-    ("Black", Some("000000")),
-    ("Gray-50%", Some("808080")),
-    ("Gray-25%", Some("C0C0C0")),
-    ("White", Some("FFFFFF")),
-    ("Dark Red", Some("C00000")),
-    ("Red", Some("FF0000")),
-    ("Orange", Some("FFC000")),
-    ("Yellow", Some("FFFF00")),
-    ("Light Green", Some("92D050")),
-    ("Green", Some("00B050")),
-    ("Light Blue", Some("00B0F0")),
-    ("Blue", Some("0070C0")),
-    ("Dark Blue", Some("002060")),
-    ("Purple", Some("7030A0")),
-];
-
 /// The sizes offered, the ribbon's list.
 const SIZES: &[f32] = &wordcraft_engine::cmd::format::SIZES;
 
@@ -156,8 +137,9 @@ type ResultReceiver = Receiver<TypingSuggestions>;
 #[derive(Default)]
 pub struct TouchBarHost {
     bar: Option<TouchBar>,
-    /// The language the bar's labels are in.
-    lang: Option<Lang>,
+    /// What the bar's labels and colours were built from: the interface language and the theme.
+    built_for: Option<(Lang, Vec<wordcraft_doc::Rgb>)>,
+    config: Config,
     /// Attaching failed once (no AppKit window): not tried again.
     unavailable: bool,
     suggestions: Option<(Asked, Option<TypingSuggestions>)>,
@@ -175,21 +157,23 @@ impl TouchBarHost {
             return;
         }
         let lang = Lang::from_pref(&app.ui.language);
+        let theme = &app.session.doc.settings.theme_colors;
+        let rebuild = self.built_for.as_ref().is_none_or(|(l, t)| *l != lang || t != theme);
+        if rebuild {
+            self.config = config(lang, theme);
+            self.built_for = Some((lang, theme.clone()));
+        }
         let bar = self.bar.get_or_insert_with(|| {
             let ctx = ctx.clone();
-            TouchBar::new(config(lang), Box::new(move || ctx.request_repaint()))
+            TouchBar::new(self.config.clone(), Box::new(move || ctx.request_repaint()))
         });
-        if !bar.is_attached() {
-            if !bar.attach(window) {
-                self.unavailable = true;
-                self.bar = None;
-                return;
-            }
-            self.lang = Some(lang);
+        if !bar.is_attached() && !bar.attach(window) {
+            self.unavailable = true;
+            self.bar = None;
+            return;
         }
-        if self.lang != Some(lang) {
-            bar.set_config(config(lang));
-            self.lang = Some(lang);
+        if rebuild {
+            bar.set_config(self.config.clone());
         }
         let actions = bar.take_actions();
         let canvas_focused = app.canvas.focused && ctx.input(|i| i.focused);
@@ -223,14 +207,14 @@ impl TouchBarHost {
             {
                 continue;
             }
-            let Some((id, params)) = command(&action) else { continue };
+            let Some((id, params)) = command(&action, &self.config) else { continue };
             match app.run(id, params) {
                 // The font colour button then wears the colour, as the ribbon's does.
                 Ok(_) => {
                     if let Action::FontColor(i) = action
-                        && let Some((_, Some(hex))) = FONT_COLORS.get(i)
+                        && let Some(rgb) = self.config.font_colors.get(i).and_then(|c| c.rgb)
                     {
-                        app.canvas.last_font_color = (*hex).to_string();
+                        app.canvas.last_font_color = hex(rgb);
                     }
                 }
                 // The command reported its refusal on the status line as any other would.
@@ -315,7 +299,7 @@ impl TouchBarHost {
         }
         let s = &app.session;
         let hide_suggestions = suggestions_hidden(app, canvas_focused);
-        let (bold, italic, highlighted, font_size) = self
+        let (bold, italic, underline, highlighted, font_size) = self
             .last
             .as_ref()
             // A column can change its ranges without changing either selection endpoint.
@@ -323,24 +307,35 @@ impl TouchBarHost {
             .map_or_else(
                 || {
                     let (bold, italic, highlighted) = wordcraft_engine::cmd::format::native_toggles(s);
-                    // The size the ribbon shows: null when the selection mixes sizes.
-                    let size = wordcraft_engine::cmd::format::state(s).get("size").and_then(Value::as_f64).map(|v| v as f32);
-                    (bold, italic, highlighted, size)
+                    // The size and underline the ribbon shows: a null size when the selection mixes sizes.
+                    let format = wordcraft_engine::cmd::format::state(s);
+                    let size = format.get("size").and_then(Value::as_f64).map(|v| v as f32);
+                    (bold, italic, format["underline"].as_bool().unwrap_or(false), highlighted, size)
                 },
-                |(_, state)| (state.bold, state.italic, state.highlighted, state.font_size),
+                |(_, state)| (state.bold, state.italic, state.underline, state.highlighted, state.font_size),
             );
-        let suggestions = self.suggestions.as_ref().filter(|(key, _)| !hide_suggestions && key == asked).and_then(|(_, result)| result.as_ref());
+        // While a lookup for the new caret is pending (typing), keep the words shown instead of
+        // blanking them on every keystroke. Taps on them are refused until the lookup lands.
+        let (word, suggestions) = match self.suggestions.as_ref().filter(|(key, _)| key == asked) {
+            _ if hide_suggestions => (None, Vec::new()),
+            Some((_, result)) => {
+                let result = result.as_ref();
+                (result.filter(|t| !t.word.is_empty()).map(|t| t.word.clone()), result.map(|t| t.suggestions.clone()).unwrap_or_default())
+            }
+            None => self.last.as_ref().map(|(_, state)| (state.word.clone(), state.suggestions.clone())).unwrap_or_default(),
+        };
         let state = State {
             enabled: true,
             hide_suggestions,
             bold,
             italic,
+            underline,
             highlighted,
             highlighter: s.last_highlight().rgb().map(|c| [c.0, c.1, c.2]),
             font_color: wordcraft_doc::Rgb::parse(&app.canvas.last_font_color).map(|c| [c.0, c.1, c.2]),
             font_size,
-            word: suggestions.filter(|t| !t.word.is_empty()).map(|t| t.word.clone()),
-            suggestions: suggestions.map(|t| t.suggestions.clone()).unwrap_or_default(),
+            word,
+            suggestions,
         };
         self.last = Some((asked.clone(), state.clone()));
         state
@@ -348,12 +343,13 @@ impl TouchBarHost {
 }
 
 /// The command a button runs, with its parameters; None for a colour or size the bar does not offer.
-fn command(action: &Action) -> Option<(&'static str, Value)> {
+fn command(action: &Action, config: &Config) -> Option<(&'static str, Value)> {
     Some(match action {
         Action::Bold => ("format.bold", json!({})),
         Action::Italic => ("format.italic", json!({})),
+        Action::Underline => ("format.underline", json!({})),
         Action::HighlightColor(i) => ("format.highlight", json!({"color": COLORS.get(*i)?.ooxml()})),
-        Action::FontColor(i) => ("format.color", json!({"color": FONT_COLORS.get(*i)?.1.unwrap_or("auto")})),
+        Action::FontColor(i) => ("format.color", json!({"color": config.font_colors.get(*i)?.rgb.map_or_else(|| "auto".into(), hex)})),
         Action::Shrink => ("format.shrinkFont", json!({})),
         Action::Grow => ("format.growFont", json!({})),
         Action::FontSize(i) => ("format.size", json!({"size": SIZES.get(*i)?})),
@@ -362,12 +358,27 @@ fn command(action: &Action) -> Option<(&'static str, Value)> {
 }
 
 /// The bar's labels in the interface language and its colours.
-fn config(lang: Lang) -> Config {
+fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("{r:02X}{g:02X}{b:02X}")
+}
+
+/// The font colours the ribbon offers: Automatic, the theme colours and their tints, then the
+/// standard colours. Swatches are named by their hex value, as the ribbon's have no names.
+fn font_colors(lang: Lang, theme: &[wordcraft_doc::Rgb]) -> Vec<Swatch> {
+    let named = |c: wordcraft_doc::Rgb| Swatch { name: c.hex(), rgb: Some([c.0, c.1, c.2]) };
+    let standard = crate::widgets::STANDARD_COLORS.iter().filter_map(|h| wordcraft_doc::Rgb::parse(h));
+    std::iter::once(Swatch { name: i18n::tr(lang, "Automatic").to_string(), rgb: None })
+        .chain(crate::widgets::theme_rows(theme).into_iter().flatten().chain(standard).map(named))
+        .collect()
+}
+
+fn config(lang: Lang, theme: &[wordcraft_doc::Rgb]) -> Config {
     let t = |s: &str| i18n::tr(lang, s).to_string();
     Config {
         labels: Labels {
             bold: t("Bold"),
             italic: t("Italic"),
+            underline: t("Underline"),
             highlight: t("Text Highlight Color"),
             font_color: t("Font Color"),
             font_size: t("Font Size"),
@@ -376,10 +387,7 @@ fn config(lang: Lang) -> Config {
             suggestion: t("Word Suggestion"),
         },
         swatches: COLORS.iter().map(|h| Swatch { name: t(h.name()), rgb: h.rgb().map(|c| [c.0, c.1, c.2]) }).collect(),
-        font_colors: FONT_COLORS
-            .iter()
-            .map(|(name, hex)| Swatch { name: t(name), rgb: hex.and_then(wordcraft_doc::Rgb::parse).map(|c| [c.0, c.1, c.2]) })
-            .collect(),
+        font_colors: font_colors(lang, theme),
         font_sizes: SIZES.to_vec(),
     }
 }
@@ -418,6 +426,25 @@ mod tests {
         }
     }
 
+    /// Typing does not blank the strip: the words stay until the new lookup lands, and a tap on
+    /// them meanwhile changes nothing.
+    #[test]
+    fn words_stay_shown_while_the_next_lookup_is_pending() {
+        let mut app = word_app();
+        let mut host = TouchBarHost::default();
+        let asked = Asked::at(&app.session);
+        host.suggestions = Some((asked.clone(), wordcraft_engine::cmd::review::typing_suggestions(&app.session, 2)));
+        let before = host.state(&app, true, &asked);
+        assert!(before.word.is_some());
+        app.session.run("text.insert", &json!({"text": "s"})).unwrap();
+        let typed = Asked::at(&app.session);
+        let held = host.state(&app, true, &typed);
+        assert_eq!((&held.word, &held.suggestions), (&before.word, &before.suggestions));
+        let text = app.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        host.run_actions(&mut app, vec![Action::Suggestion { text: held.word.unwrap(), at_sentence_start: false }], true, false);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), text);
+    }
+
     #[test]
     fn a_lookup_finishing_during_new_input_does_not_publish_its_word() {
         let app = word_app();
@@ -447,7 +474,7 @@ mod tests {
         s.run("document.setText", &json!({"text": "word"})).unwrap();
         s.run("select.all", &json!({})).unwrap();
         for i in 0..COLORS.len() {
-            let (id, params) = command(&Action::HighlightColor(i)).unwrap();
+            let (id, params) = command(&Action::HighlightColor(i), &Config::default()).unwrap();
             assert!(s.run(id, &params).is_ok(), "{params}");
         }
     }
@@ -459,20 +486,22 @@ mod tests {
         let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
         s.run("document.setText", &json!({"text": "word"})).unwrap();
         s.run("select.all", &json!({})).unwrap();
-        let config = config(Lang::from_pref(""));
-        let mut seen = Vec::new();
-        for i in 0..config.font_colors.len() {
-            let (id, params) = command(&Action::FontColor(i)).unwrap();
+        let config = config(Lang::from_pref(""), &s.doc.settings.theme_colors);
+        // Automatic, six rows of theme colours and the standard colours, as the ribbon offers.
+        assert!(config.font_colors.len() > 60, "{}", config.font_colors.len());
+        for (i, swatch) in config.font_colors.iter().enumerate() {
+            let (id, params) = command(&Action::FontColor(i), &config).unwrap();
             assert!(s.run(id, &params).is_ok(), "{params}");
-            let color = wordcraft_engine::cmd::format::state(&s)["color"].clone();
-            assert!(!seen.contains(&color), "{color}");
-            seen.push(color);
+            let applied = wordcraft_engine::cmd::format::state(&s)["color"].as_str().map(str::to_ascii_uppercase);
+            if let Some(rgb) = swatch.rgb {
+                assert_eq!(applied, Some(hex(rgb)), "{params}");
+            }
         }
         for i in 0..config.font_sizes.len() {
-            let (id, params) = command(&Action::FontSize(i)).unwrap();
+            let (id, params) = command(&Action::FontSize(i), &config).unwrap();
             assert!(s.run(id, &params).is_ok(), "{params}");
         }
-        assert!(command(&Action::FontSize(config.font_sizes.len())).is_none());
+        assert!(command(&Action::FontSize(config.font_sizes.len()), &config).is_none());
     }
 
     /// The size between A− and A+ follows the selection, and shows none for mixed sizes.

@@ -2,22 +2,29 @@ use super::buttons::DROPDOWN;
 use super::tooltip::{keytip_badge, show_hint};
 use super::{Color32, CornerRadius, Rect, Response, Sense, Stroke, Tokens, Ui, icons, pos2, regular, vec2};
 
-/// Word's standard colour grid (theme colours + tints, standard colours). Returns a picked hex.
-pub fn color_grid(ui: &mut Ui, theme: &[wordcraft_doc::Rgb]) -> Option<String> {
-    let mut picked = None;
-    ui.label(egui::RichText::new(tl!("Theme Colors")).small().weak());
+/// Word's ten standard colours, under the theme colours.
+pub(crate) const STANDARD_COLORS: [&str; 10] = ["C00000", "FF0000", "FFC000", "FFFF00", "92D050", "00B050", "00B0F0", "0070C0", "002060", "7030A0"];
+
+/// The theme colours' rows as the grid shows them: the colours, then three lighter and two darker
+/// tints of each.
+pub(crate) fn theme_rows(theme: &[wordcraft_doc::Rgb]) -> Vec<Vec<wordcraft_doc::Rgb>> {
     let base: Vec<wordcraft_doc::Rgb> = theme.iter().take(10).copied().collect();
     let tint = |c: wordcraft_doc::Rgb, k: f32| {
         let f = |v: u8| if k >= 0.0 { (v as f32 + (255.0 - v as f32) * k) as u8 } else { (v as f32 * (1.0 + k)) as u8 };
         wordcraft_doc::Rgb(f(c.0), f(c.1), f(c.2))
     };
     let order = [1usize, 0, 3, 2, 4, 5, 6, 7, 8, 9];
-    for k in [0.0f32, 0.8, 0.6, 0.4, -0.25, -0.5] {
+    [0.0f32, 0.8, 0.6, 0.4, -0.25, -0.5].iter().map(|&k| order.iter().filter_map(|&i| base.get(i)).map(|&c| tint(c, k)).collect()).collect()
+}
+
+/// Word's standard colour grid (theme colours + tints, standard colours). Returns a picked hex.
+pub fn color_grid(ui: &mut Ui, theme: &[wordcraft_doc::Rgb]) -> Option<String> {
+    let mut picked = None;
+    ui.label(egui::RichText::new(tl!("Theme Colors")).small().weak());
+    for (row, colors) in theme_rows(theme).into_iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, if k == 0.0 { 6.0 } else { 0.0 });
-            for i in order {
-                let Some(c) = base.get(i).copied() else { continue };
-                let c = tint(c, k);
+            ui.spacing_mut().item_spacing = vec2(3.0, if row == 0 { 6.0 } else { 0.0 });
+            for c in colors {
                 if swatch(ui, c) {
                     picked = Some(c.hex());
                 }
@@ -28,7 +35,7 @@ pub fn color_grid(ui: &mut Ui, theme: &[wordcraft_doc::Rgb]) -> Option<String> {
     ui.label(egui::RichText::new(tl!("Standard Colors")).small().weak());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
-        for hex in ["C00000", "FF0000", "FFC000", "FFFF00", "92D050", "00B050", "00B0F0", "0070C0", "002060", "7030A0"] {
+        for hex in STANDARD_COLORS {
             if let Some(c) = wordcraft_doc::Rgb::parse(hex)
                 && swatch(ui, c)
             {
