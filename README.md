@@ -48,6 +48,15 @@ cargo run --release --locked -p wordcraft
 
 Add `-- --sample` to open the sample document. In a blank document, click in the editing area to see sentence starters, then tap one to see next-word suggestions. To test French suggestions, set **Review → Language → Set Proofing Language** to French, type `bonjuor`, then pause. If the selected language has no available dictionary, see [Spelling dictionaries](docs/spelling-dictionaries.md).
 
+**Interface in French (or another language):** the translations come from [craft-i18n](https://github.com/storytold/craft-i18n) and are embedded when the app is built. Without them, the interface is English only. Fetch them at the pinned revision inside the project, then build with `CRAFT_I18N_DIR`:
+
+```sh
+git init -q target/craft-i18n && git -C target/craft-i18n fetch -q --depth 1 https://github.com/storytold/craft-i18n "$(cat craft-i18n.rev)" && git -C target/craft-i18n checkout -q FETCH_HEAD
+CRAFT_I18N_DIR="$PWD/target/craft-i18n" cargo run --release --locked -p wordcraft
+```
+
+Then choose **File → Options → Language → Interface language → Français**. "Automatic" follows the macOS language. The same checkout also brings the spelling dictionaries and hyphenation for the Touch Bar suggestions. Release builds always include it.
+
 To build the same DMG as a release (ad-hoc signed):
 
 ```sh

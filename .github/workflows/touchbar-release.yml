@@ -46,7 +46,7 @@ jobs:
           ref: e56d26244bbac099bfd42e23fb12f78a4be418a7
       - name: Use craft-i18n when available
         if: steps.i18n.outcome == 'success'
-        run: echo "CRAFT_I18N_DIR=$GITHUB_WORKSPACE/craft-i18n/language-data" >> "$GITHUB_ENV"
+        run: echo "CRAFT_I18N_DIR=$GITHUB_WORKSPACE/craft-i18n" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Format
@@ -81,7 +81,7 @@ jobs:
           ref: e56d26244bbac099bfd42e23fb12f78a4be418a7
       - name: Use craft-i18n when available
         if: steps.i18n.outcome == 'success'
-        run: echo "CRAFT_I18N_DIR=$GITHUB_WORKSPACE/craft-i18n/language-data" >> "$GITHUB_ENV"
+        run: echo "CRAFT_I18N_DIR=$GITHUB_WORKSPACE/craft-i18n" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -98,6 +98,9 @@ jobs:
           cargo test --locked -p wordcraft-ui-egui touch_bar
           cargo test --locked -p wordcraft-engine typing
       - name: Package WordCraft.app (universal, ad-hoc signed)
+        # A release without the translations would be English only: fail instead.
+        env:
+          CRAFT_I18N_REQUIRED: "1"
         run: packaging/macos/package.sh --arch universal
       - name: Publish the release
         uses: softprops/action-gh-release@v2
